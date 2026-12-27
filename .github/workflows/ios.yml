@@ -2,6 +2,12 @@ name: iOS companion
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard macOS runner
+        type: choice
+        default: macos-26-intel
+        options: [macos-26-intel, macos-26, macos-15]
   push:
     branches: [main]
     paths:
@@ -12,12 +18,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: privet-ios-${{ github.ref }}
+  group: privet-ios-${{ github.ref }}-${{ inputs.runner || 'macos-26-intel' }}
   cancel-in-progress: true
 
 jobs:
+  measurements:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ios
+      - name: Test battery comparisons separately from Xcode
+        working-directory: ios
+        run: swift test
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner == 'macos-15' && 'macos-15' || inputs.runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 25
     defaults:
       run:
@@ -47,10 +64,12 @@ jobs:
             fi
             xcodebuild -project Privet.xcodeproj -scheme Privet -configuration Release \
               -sdk "$sdk" -destination "$destination" -derivedDataPath "$RUNNER_TEMP/$sdk" \
+              ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
               build
             app="$RUNNER_TEMP/$sdk/Build/Products/Release-$sdk/Privet.app"
             test -x "$app/Privet"
+            lipo "$app/Privet" -verify_arch arm64
             test -f "$app/PrivacyInfo.xcprivacy"
             test -f "$app/Assets.car"
             plutil -lint "$app/Info.plist"

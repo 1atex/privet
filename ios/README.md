@@ -44,12 +44,12 @@ xcodebuild -project Privet.xcodeproj -scheme Privet -configuration Release \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-[GitHub Actions](../.github/workflows/ios.yml) запускается вручную через **Actions → iOS companion → Run workflow** и при изменениях `ios/**` или самого workflow в ветке `main`. Задание использует [macOS 15 на Apple Silicon](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), токен только для чтения репозитория и [закреплённые версии действий](https://docs.github.com/en/actions/reference/security/secure-use). Apple Account, ключи подписи и профили в CI не требуются. Публикации в App Store и TestFlight нет.
+[GitHub Actions](../.github/workflows/ios.yml) запускается вручную через **Actions → iOS companion → Run workflow** и при изменениях `ios/**` или самого workflow в ветке `main`. Тесты расчётов Swift запускаются отдельно на Linux и повторяются в Xcode на [macOS 26 Intel](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). При ручном запуске можно выбрать macOS 26 или 15 на Apple Silicon. Оба задания используют токен только для чтения репозитория и [закреплённые версии действий](https://docs.github.com/en/actions/reference/security/secure-use). Apple Account, ключи подписи и профили в CI не требуются. Публикации в App Store и TestFlight нет.
 
 Артефакт доступен до семи дней. После извлечения внешнего ZIP можно проверить оба файла командой `shasum -a 256 -c SHA256SUMS`.
 
 | Файл | Назначение |
 |---|---|
-| `Privet-Simulator.zip` | Сборка для симулятора. Распакуй на Mac и перетащи `Privet.app` в открытый iPhone Simulator. |
+| `Privet-Simulator.zip` | Сборка для симулятора arm64. Распакуй на Mac с Apple Silicon и перетащи `Privet.app` в открытый iPhone Simulator. |
 | `Privet-Unsigned.ipa` | Архив с `Payload/Privet.app` для физического устройства. **Без подписи и профиля этот IPA не устанавливается на iPhone.** Для личной установки проще использовать исходники в Xcode по инструкции выше. |
 | `SHA256SUMS` | Контрольные суммы файлов для проверки целостности после скачивания. |

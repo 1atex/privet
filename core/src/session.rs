@@ -58,6 +58,8 @@ impl Queue {
                     | Input::Clipboard(_)
                     | Input::ReleaseKeys
                     | Input::Key(_, false)
+                    // Dropping a keyboard change would also corrupt later text.
+                    | Input::Chord { modifier: 0xe0, key: 0x2c, shift: false }
                     | Input::Keyboard(_)
             )
         {
@@ -601,6 +603,28 @@ mod tests {
         assert_eq!(pending.pop_back(), Some(Input::Key(4, false)));
         assert_eq!(pending.len(), 48);
     }
+    #[tokio::test]
+    async fn language_switch_stays_ordered_when_input_is_backed_up() {
+        let q = Queue::default();
+        let next_layout = || Input::Chord {
+            modifier: 0xe0,
+            key: 0x2c,
+            shift: false,
+        };
+        for _ in 0..48 {
+            q.push(Input::Key(4, true));
+        }
+        q.push(Input::ReleaseKeys);
+        q.push(next_layout());
+        for _ in 0..48 {
+            assert_eq!(q.next().await, Input::Key(4, true));
+        }
+        let pending = q.pending.lock().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], Input::ReleaseKeys);
+        assert_eq!(pending[1], next_layout());
+    }
+
     #[tokio::test]
     async fn coalesce_only_motion() {
         let q = Queue::default();
