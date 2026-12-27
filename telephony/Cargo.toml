@@ -1,0 +1,23 @@
+[package]
+name = "telephony"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+quick-xml = "0.42"
+windows-collections = "0.3.2"
+windows = { version = "0.62.2", features = [
+    "ApplicationModel_Calls",
+    "Devices_Enumeration",
+    "Devices_Bluetooth_Rfcomm",
+    "Networking_Sockets",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+
+[dev-dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

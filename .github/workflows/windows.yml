@@ -1,0 +1,51 @@
+name: Windows
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.0-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust and fetch locked dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc --version --verbose
+          foreach ($crate in 'core', 'native', 'notifications', 'telephony', 'telephony/access') {
+            cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path "$crate/Cargo.toml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Validate Windows packaging without registration
+        shell: powershell
+        run: .\packaging\Test-Package.ps1
+
+      - name: Build offline, run device-free tests and audit portable ZIP
+        shell: powershell
+        run: .\packaging\Make-Zip.ps1 -Build -Offline
+
+      - name: Store the portable bundle and checksum
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Privet-windows-x64
+          path: |
+            core/target/dist/Privet-windows-x64.zip
+            core/target/dist/Privet-windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

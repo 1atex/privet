@@ -1,0 +1,22 @@
+[package]
+name = "privet-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+idevice = { version = "=0.1.69", default-features = false, features = ["diagnostics_relay", "heartbeat", "ring", "usbmuxd", "tcp", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "cryptexd", "mobile_image_mounter", "mdns"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util", "sync", "signal"] }
+uuid = {version = "1", features = ["v4"]}
+plist = "1"
+sha2 = "0.10"
+mdns-sd = "0.17"
+serde_json = "1"
+windows = { version = "0.62.2", features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+
+[profile.release]
+strip = true
