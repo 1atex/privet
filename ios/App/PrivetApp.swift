@@ -62,9 +62,11 @@ enum Storage {
     }
 }
 
-private let violet = Color(red: 0.81, green: 0.72, blue: 1)
-private let mint = Color(red: 0.55, green: 0.92, blue: 0.84)
+let violet = Color(red: 0.81, green: 0.72, blue: 1)
+let mint = Color(red: 0.55, green: 0.92, blue: 0.84)
 private let ink = Color(red: 0.12, green: 0.10, blue: 0.20)
+
+private enum Page { case measure, compare, journal }
 
 private struct Dashboard: View {
     @Environment(\.locale) private var locale
@@ -77,11 +79,38 @@ private struct Dashboard: View {
     @State private var erase = false
     @State private var loadFailed = false
     @State private var notice: String?
+    @State private var page = Page.measure
+    @State private var lowPower = false
+    @State private var proposed: Reading?
+    @State private var loaded = false
 
     private var w: Words { Words(russian: locale.language.languageCode?.identifier == "ru") }
     private var accent: Color { scheme == .dark ? violet : Color(red: 0.34, green: 0.19, blue: 0.63) }
 
     var body: some View {
+        TabView(selection: $page) {
+            measurement.tabItem { Label(w("Замер", "Measure"), systemImage: "gauge.with.dots.needle.67percent") }
+                .tag(Page.measure)
+            ComparisonPage(book: book, w: w, lowPower: $lowPower)
+                .tabItem { Label(w("Сравнение", "Compare"), systemImage: "chart.bar.fill") }
+                .tag(Page.compare)
+            JournalPage(entries: book.entries, w: w, onDelete: remove, onToggle: toggle)
+                .tabItem { Label(w("Дневник", "Journal"), systemImage: "book.closed.fill") }
+                .tag(Page.journal)
+        }
+        .tint(accent)
+        .alert(w("Замеры", "Measurements"), isPresented: Binding(
+            get: { notice != nil }, set: { if !$0 { notice = nil } }
+        )) {
+            Button("OK") { notice = nil }
+        } message: { Text(notice ?? "") }
+        .task { if !loaded { load() } }
+        .onChange(of: phase) { _, value in
+            if value == .active { sample = Gauge.sample() }
+        }
+    }
+
+    private var measurement: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
@@ -91,9 +120,13 @@ private struct Dashboard: View {
                             Text(w("Не удалось прочитать замеры. Повторите попытку или удалите повреждённые данные.", "Could not read the saved measurements. Retry or erase the saved data."))
                             Button(w("Повторить", "Retry")) { load() }
                         }.panel()
-                    } else {
+                    } else if loaded {
                         controls
-                        results
+                        if let entry = book.entries.first {
+                            latest(entry)
+                        }
+                    } else {
+                        ProgressView()
                     }
                     Button { guide = true } label: {
                         Label(w("Подключение и раскладки", "Connection and keyboards"), systemImage: "keyboard")
@@ -120,17 +153,18 @@ private struct Dashboard: View {
                                 isPresented: $erase, titleVisibility: .visible) {
                 Button(w("Удалить", "Erase"), role: .destructive) { save(Notebook()) }
             }
-            .alert(w("Замеры", "Measurements"), isPresented: Binding(
-                get: { notice != nil }, set: { if !$0 { notice = nil } }
-            )) {
-                Button("OK") { notice = nil }
-            } message: { Text(notice ?? "") }
-            .task { load() }
-            .onChange(of: phase) { _, value in
-                if value == .active { sample = Gauge.sample() }
+            .alert(w("Сохранить без оценки?", "Save without a rate?"), isPresented: Binding(
+                get: { proposed != nil }, set: { if !$0 { proposed = nil } }
+            ), presenting: proposed) { reading in
+                Button(w("Сохранить", "Save")) { finish(reading) }
+                Button(w("Продолжить замер", "Keep measuring"), role: .cancel) {}
+            } message: { reading in
+                if let pending = book.pending {
+                    let run = Run(start: pending.reading, end: reading)
+                    Text(run.estimate(w))
+                }
             }
         }
-        .tint(accent)
     }
 
     private func load() {
@@ -138,31 +172,63 @@ private struct Dashboard: View {
         do {
             book = try Storage.read()
             mode = book.pending?.mode ?? mode
+            lowPower = book.entries.first(where: { $0.eligible })?.run.start.lowPower ?? sample?.lowPower ?? false
+            loaded = true
             loadFailed = false
         } catch { loadFailed = true }
     }
 
-    private func save(_ next: Notebook) {
+    @discardableResult private func save(_ next: Notebook) -> Bool {
         do {
             try Storage.store(next)
             book = next
+            loaded = true
             loadFailed = false
+            return true
         } catch {
-            notice = w("Сохранение не удалось. Предыдущий замер оставлен без изменений.",
-                       "Could not save your reading. The previous measurement is unchanged.")
+            notice = w("Не удалось сохранить изменения. Данные остались прежними.",
+                       "Could not save changes. Your previous data is unchanged.")
+            return false
+        }
+    }
+
+    private func remove(_ id: UUID) {
+        var next = book
+        next.remove(id)
+        save(next)
+    }
+
+    private func toggle(_ id: UUID) {
+        var next = book
+        next.toggleOmission(id)
+        save(next)
+    }
+
+    private func finish(_ reading: Reading) {
+        var next = book
+        guard next.finish(reading) else {
+            notice = w("Заряд пока недоступен. Начало сохранено.", "Level unavailable. Your starting reading is saved.")
+            return
+        }
+        if save(next), let entry = next.entries.first, entry.eligible {
+            lowPower = entry.run.start.lowPower
         }
     }
 
     private func measure() {
         let now = Gauge.sample()
         sample = now
-        var next = book
-        if next.pending != nil {
-            guard next.finish(now) else {
-                notice = w("Заряд пока недоступен. Начало сохранено.", "Level unavailable. Your starting reading is saved.")
-                return
+        if let pending = book.pending {
+            let run = Run(start: pending.reading, end: now)
+            if run.exclusion == .short || run.exclusion == .unchanged {
+                proposed = now
+            } else {
+                finish(now)
             }
-        } else if !next.begin(mode, now) {
+            return
+        }
+        var next = book
+        if !next.begin(mode, now) {
             notice = now.valid ? w("Отключите зарядку и проверьте питание.", "Unplug the phone and check the power source.")
                 : w("Нет показаний батареи. Нужен физический iPhone.", "No battery reading. Use a physical iPhone.")
             return
@@ -173,7 +239,7 @@ private struct Dashboard: View {
     private func overview(_ reading: Reading) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(reading.power.label(w), systemImage: "battery.75percent").font(.headline)
+                Label(reading.power.label(w), systemImage: reading.power == .plugged ? "bolt.fill" : "iphone").font(.headline)
                 Spacer()
                 Button { sample = Gauge.sample() } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
@@ -210,20 +276,37 @@ private struct Dashboard: View {
                 Label(pending.mode.label(w), systemImage: "stopwatch").sectionTitle()
                 Text("\(pending.reading.charge) · \(pending.reading.time.formatted(date: .abbreviated, time: .shortened))")
                     .monospacedDigit()
-                Text(w("Начало сохранено. Вернитесь через 15–30 минут. Можно закрыть приложение.",
-                       "Start saved. Return in 15–30 minutes. You can close the app."))
+                let earliest = pending.reading.time.addingTimeInterval(900)
+                let time = earliest.formatted(date: .omitted, time: .shortened)
+                Text(w("Начало сохранено. Завершите после \(time). Чем дольше замер, тем меньше влияет округление.",
+                       "Start saved. Finish after \(time). Longer runs reduce the effect of rounding."))
                     .font(.subheadline).foregroundStyle(.secondary)
             } else {
                 Text(w("Замер расхода", "Measure drain")).sectionTitle()
-                Picker(w("Режим на ПК", "PC mode"), selection: $mode) {
-                    ForEach(Mode.allCases, id: \.self) { value in Text(value.label(w)).tag(value) }
-                }.pickerStyle(.menu).buttonStyle(.bordered).controlSize(.large)
+                ForEach(Mode.allCases, id: \.self) { value in
+                    Button { mode = value } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: value == .mirror ? "display" : "iphone")
+                                .frame(width: 24).accessibilityHidden(true)
+                            Text(value.label(w)).font(.headline).multilineTextAlignment(.leading)
+                            Spacer(minLength: 4)
+                            Image(systemName: value == mode ? "checkmark.circle.fill" : "circle")
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        .frame(minHeight: 48)
+                        .background(accent.opacity(value == mode ? 0.15 : 0.05), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .accessibilityAddTraits(value == mode ? .isSelected : [])
+                }
                 Text(mode == .idle
                      ? w("Остановите трансляцию на ПК. Отключите зарядку и оставьте экран включённым.",
                          "Stop mirroring on the PC. Unplug the phone and leave its screen on.")
-                     : w("Запустите трансляцию на ПК и оставьте вкладку «Экран» открытой. Отключите зарядку.",
-                         "Start mirroring on the PC and keep the Screen tab visible. Unplug the phone."))
+                     : w("Отключите «Эко» на ПК, запустите трансляцию и оставьте вкладку «Экран» открытой. Отсоедините зарядку.",
+                         "Disable Eco on the PC, start mirroring and keep the Screen tab visible. Unplug the phone."))
                     .font(.subheadline).foregroundStyle(.secondary)
+                Label(w("От 15 минут на режим", "At least 15 min per mode"), systemImage: "clock")
+                    .font(.footnote.weight(.medium))
             }
             Button(action: measure) {
                 Label(book.pending == nil ? w("Начать замер", "Start measurement") : w("Завершить замер", "Finish measurement"),
@@ -243,49 +326,21 @@ private struct Dashboard: View {
         }.panel()
     }
 
-    private var results: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(w("Сравнение", "Comparison")).sectionTitle()
-            ForEach(Mode.allCases, id: \.self) { value in
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(value.label(w), systemImage: value == .idle ? "iphone" : "display")
-                        .font(.headline)
-                    if let run = book[value] {
-                        Text(run.summary(w)).monospacedDigit()
-                        Text(run.estimate(w)).foregroundStyle(accent).font(.subheadline.weight(.semibold))
-                        DisclosureGroup(w("Условия", "Conditions")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(run.start.time.formatted(date: .abbreviated, time: .shortened))
-                                LabeledContent(w("Нагрев", "Thermal"), value: "\(run.start.heat.label(w)) → \(run.end.heat.label(w))")
-                                LabeledContent(w("Питание", "Power"), value: "\(run.start.power.label(w)) → \(run.end.power.label(w))")
-                                LabeledContent(w("Экономия", "Low power"), value: "\(run.start.saver(w)) → \(run.end.saver(w))")
-                            }.font(.footnote)
-                        }.font(.subheadline)
-                    } else {
-                        Text(w("Нет замера", "No measurement")).foregroundStyle(.secondary)
-                    }
-                }
-                Divider()
-            }
-            if let text = book.comparison(w) {
-                Text(text).font(.title3.bold()).foregroundStyle(accent)
-            }
-            Text(w("Расход всего телефона в процентных пунктах за час. Сравнивайте при одинаковой яркости и нагрузке.",
-                   "Whole-device drain in percentage points per hour. Match brightness and workload."))
-                .font(.footnote).foregroundStyle(.secondary)
-            if book.hasResults {
-                ShareLink(item: book.report(w)) {
-                    Label(w("Поделиться отчётом", "Share report"), systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                }.buttonStyle(.bordered).controlSize(.large)
-                Text(w("В отчёте нет дат и идентификаторов.", "Dates and identifiers are omitted."))
-                    .font(.footnote).foregroundStyle(.secondary)
+    private func latest(_ entry: Entry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(w("Последний замер", "Latest run")).sectionTitle()
+            Text(entry.mode.label(w)).font(.headline)
+            Text(entry.run.summary(w)).monospacedDigit()
+            Text(entry.run.estimate(w)).font(.subheadline.weight(.medium)).foregroundStyle(accent)
+            Button { page = .journal } label: {
+                Label(w("Открыть дневник", "Open journal"), systemImage: "book.closed")
+                    .frame(minHeight: 44)
             }
         }.panel()
     }
 }
 
-private extension View {
+extension View {
     func sectionTitle() -> some View {
         font(.title2.bold()).accessibilityAddTraits(.isHeader)
     }

@@ -9,6 +9,7 @@
 		A10000000000000000000003 = {isa = PBXBuildFile; fileRef = B10000000000000000000003; };
 		A10000000000000000000004 = {isa = PBXBuildFile; fileRef = B10000000000000000000004; };
 		A10000000000000000000005 = {isa = PBXBuildFile; fileRef = B10000000000000000000005; };
+		A10000000000000000000006 = {isa = PBXBuildFile; fileRef = B10000000000000000000008; };
 
 		B10000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/PrivetApp.swift; sourceTree = "<group>"; };
 		B10000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Guide.swift; sourceTree = "<group>"; };
@@ -17,13 +18,14 @@
 		B10000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.xml; path = App/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		B10000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
 		B10000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Privet.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Diary.swift; sourceTree = "<group>"; };
 
 		C10000000000000000000001 = {
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000001, B10000000000000000000002, B10000000000000000000003,
 				B10000000000000000000004, B10000000000000000000005, B10000000000000000000006,
-				C10000000000000000000002,
+				B10000000000000000000008, C10000000000000000000002,
 			);
 			sourceTree = "<group>";
 		};
@@ -31,7 +33,7 @@
 		C10000000000000000000003 = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (A10000000000000000000001, A10000000000000000000002, A10000000000000000000003,);
+			files = (A10000000000000000000001, A10000000000000000000002, A10000000000000000000003, A10000000000000000000006,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		C10000000000000000000004 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
@@ -83,9 +85,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				INFOPLIST_FILE = App/Info.plist;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.privet.companion;
 				PRODUCT_NAME = Privet;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -99,9 +101,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				INFOPLIST_FILE = App/Info.plist;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.privet.companion;
 				PRODUCT_NAME = Privet;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

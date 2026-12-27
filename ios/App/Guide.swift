@@ -31,12 +31,16 @@ struct Guide: View {
                            "With PC input on and Privet focused, switching languages in Windows cycles the iPhone keyboard. Use F6 to realign them. Two matching layouts work best."))
                 }
                 Section(w("Честное сравнение", "Comparable readings")) {
-                    Text(w("На ПК отключите «Эко», иначе показ остановится после двух минут без ввода. Проведите два одинаковых интервала по 15–30 минут. Меняйте только трансляцию. Следите, чтобы экран iPhone не заблокировался, а окно на ПК оставалось видимым.",
-                           "Turn off Eco on the PC to prevent a stop after two minutes without input. Run two matching 15–30 minute intervals, changing only mirroring. Keep your iPhone unlocked and the PC window visible."))
+                    Text(w("На ПК отключите «Эко» и паузу при потере фокуса на время проверки. Проведите два одинаковых интервала по 15–30 минут. Меняйте только трансляцию. Следите, чтобы экран iPhone не заблокировался, а окно на ПК оставалось видимым.",
+                           "Temporarily disable Eco and pause on focus loss on the PC. Run two matching 15–30 minute intervals, changing only mirroring. Keep your iPhone unlocked and the PC window visible."))
                     Text(w("Режим выбирается вручную. Программа видит только начало и конец. Зарядка между замерами, смена времени или нагрузки исказят оценку. Нагрев отражает состояние системы, без градусов.",
                            "You select the mode. Only the endpoints are sampled. Charging in between, changing the clock or workload may skew results. Thermal state is a system category, without degrees."))
-                    Text(w("На iPhone хранится один старт и последний результат каждого режима. Новое завершение заменяет предыдущий результат. Данные не отправляются на ПК. Экспорт запускаете вы.",
-                           "One start and the last result per mode are stored on iPhone. Completing a run replaces its previous result. No data goes to the PC. You choose whether to share."))
+                    Text(w("В дневнике нажмите на запись, чтобы посмотреть оба замера. Если во время теста вы подключали зарядку или прерывали показ, исключите запись из сравнения. Её можно вернуть или удалить.",
+                           "Tap a journal entry to see both readings. Exclude it if you charged the phone or interrupted mirroring. You can include it again or delete it."))
+                    Text(w("На вкладке «Сравнение» выберите режим энергосбережения. В сводке учитывается время всех подходящих интервалов, даже если индикатор не сдвинулся. Один пункт за 15 минут меняет оценку на 4 п. п./ч.",
+                           "On Compare, choose a Low Power Mode setting. All qualifying intervals contribute time, even without a visible drop. One point over 15 minutes changes the estimate by 4 pp/h."))
+                    Text(w("Дневник хранится на этом iPhone. При ручном экспорте передаются только сводные показатели выбранного режима энергосбережения.",
+                           "The journal stays on this iPhone. Sharing sends only totals for the selected Low Power Mode setting."))
                 }
             }
             .navigationTitle(w("Как пользоваться", "Guide"))

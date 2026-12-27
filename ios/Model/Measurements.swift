@@ -65,7 +65,10 @@ struct Reading: Codable, Equatable {
     }
 
     var valid: Bool { level.map { (0...100).contains($0) } ?? false }
-    var charge: String { level.map { "\($0)%" } ?? "—" }
+    var charge: String {
+        guard valid, let level else { return "—" }
+        return "\(level)%"
+    }
 
     func saver(_ w: Words) -> String {
         lowPower ? w("Вкл.", "On") : w("Выкл.", "Off")
@@ -99,7 +102,7 @@ struct Run: Codable, Equatable {
             case .short: return w("Для оценки расхода нужно хотя бы 15 минут.", "Measure for at least 15 minutes to estimate drain.")
             case .saver: return w("Режим энергосбережения изменился.", "Low Power Mode changed.")
             case .increased: return w("Заряд вырос. Повторите без зарядки.", "Charge increased. Repeat without charging.")
-            case .unchanged: return w("Изменения пока не видны. Попробуйте дольше.", "No measurable change. Try a longer interval.")
+            case .unchanged: return w("Процент не изменился. Это не означает нулевой расход.", "No visible change. The phone may still have used power.")
             }
         }
     }
@@ -131,14 +134,150 @@ struct Run: Codable, Equatable {
     }
 }
 
+struct Entry: Codable, Equatable, Identifiable {
+    let id: UUID
+    let mode: Mode
+    let run: Run
+    var omitted: Bool
+
+    init(mode: Mode, run: Run) {
+        id = UUID()
+        self.mode = mode
+        self.run = run
+        omitted = false
+    }
+
+    // Dropping unchanged intervals would systematically inflate pooled drain.
+    // Keep their elapsed time without claiming their individual drain was zero.
+    var eligible: Bool {
+        !omitted && (run.exclusion == nil || run.exclusion == .unchanged)
+    }
+}
+
+struct Totals: Equatable {
+    private(set) var count = 0
+    private(set) var seconds: TimeInterval = 0
+    private(set) var drop = 0
+    private(set) var unchanged = 0
+
+    mutating func add(_ entry: Entry) {
+        guard entry.eligible, let delta = entry.run.delta else { return }
+        count += 1
+        seconds += entry.run.seconds
+        drop -= delta
+        if delta == 0 { unchanged += 1 }
+    }
+
+    var rate: Double? {
+        guard seconds > 0, drop > 0 else { return nil }
+        return Double(drop) * 3600 / seconds
+    }
+
+    func description(_ w: Words) -> String {
+        guard count > 0 else { return w("Нет подходящих замеров", "No qualifying measurements") }
+        let change = drop == 0 ? "0" : "−\(drop)"
+        return "\(w("Замеров", "Runs")) \(count)  ·  \(w.minutes(seconds))  ·  \(change) \(w("п. п.", "pp"))"
+    }
+
+    func estimate(_ w: Words) -> String {
+        guard let rate else {
+            return count == 0 ? "—" : w("Нет видимого снижения", "No visible drop")
+        }
+        return "≈ \(w.decimal(rate)) \(w.rateUnit)"
+    }
+}
+
+struct Comparison {
+    let lowPower: Bool
+    private(set) var idle = Totals()
+    private(set) var mirror = Totals()
+
+    init(entries: [Entry], lowPower: Bool) {
+        self.lowPower = lowPower
+        for entry in entries where entry.run.start.lowPower == lowPower {
+            switch entry.mode {
+            case .idle: idle.add(entry)
+            case .mirror: mirror.add(entry)
+            }
+        }
+    }
+
+    var count: Int { idle.count + mirror.count }
+    var difference: Double? {
+        guard let a = idle.rate, let b = mirror.rate else { return nil }
+        return b - a
+    }
+
+    func contrast(_ w: Words) -> String? {
+        guard let difference else { return nil }
+        if abs(difference) < 0.05 {
+            return w("После округления расход совпадает.", "Drain estimates match after rounding.")
+        }
+        let sign = difference > 0 ? "+" : "−"
+        return "\(w("С трансляцией", "With mirroring"))  ≈ \(sign)\(w.decimal(abs(difference))) \(w.rateUnit)"
+    }
+
+    // Share only the displayed totals. Never encode the notebook, timestamps,
+    // identifiers, skipped readings or individual sessions into the share sheet.
+    func report(_ w: Words) -> String {
+        let saver = lowPower ? w("включено", "on") : w("выключено", "off")
+        var lines = [w("Привет · Расход заряда iPhone", "Privet · iPhone battery drain"),
+                     "\(w("Энергосбережение", "Low Power Mode"))  \(saver)"]
+        for (mode, totals) in [(Mode.idle, idle), (Mode.mirror, mirror)] where totals.count > 0 {
+            lines += ["", mode.label(w), totals.description(w), totals.estimate(w)]
+            if totals.unchanged > 0 {
+                lines.append("\(w("Без видимого снижения", "No visible drop"))  \(totals.unchanged)")
+            }
+        }
+        if let text = contrast(w) { lines += ["", text] }
+        lines += ["", w("Оценка расхода всего телефона по целым процентам. Скорость указана в процентных пунктах за час.",
+                        "Whole-device estimates from rounded battery levels, in percentage points per hour.")]
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct Notebook: Codable, Equatable {
     private(set) var pending: Start?
-    private(set) var idle: Run?
-    private(set) var mirror: Run?
+    private(set) var entries: [Entry] = []
+    var isEmpty: Bool { pending == nil && entries.isEmpty }
 
-    subscript(mode: Mode) -> Run? { mode == .idle ? idle : mirror }
-    var hasResults: Bool { idle != nil || mirror != nil }
-    var isEmpty: Bool { pending == nil && !hasResults }
+    init() {}
+
+    private enum Keys: String, CodingKey { case version, pending, entries, idle, mirror }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        pending = try c.decodeIfPresent(Start.self, forKey: .pending)
+        let version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        switch version {
+        case 1:
+            // Version 1 omitted nil keys, including its version marker.
+            guard !c.contains(.entries) else {
+                throw DecodingError.dataCorruptedError(forKey: .entries, in: c, debugDescription: "Missing format version")
+            }
+            if let idle = try c.decodeIfPresent(Run.self, forKey: .idle) {
+                entries.append(Entry(mode: .idle, run: idle))
+            }
+            if let mirror = try c.decodeIfPresent(Run.self, forKey: .mirror) {
+                entries.append(Entry(mode: .mirror, run: mirror))
+            }
+            entries.sort { $0.run.end.time > $1.run.end.time }
+        case 2:
+            entries = try c.decode([Entry].self, forKey: .entries)
+            guard Set(entries.map(\.id)).count == entries.count else {
+                throw DecodingError.dataCorruptedError(forKey: .entries, in: c, debugDescription: "Duplicate entry")
+            }
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .version, in: c, debugDescription: "Unsupported format")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(2, forKey: .version)
+        try c.encodeIfPresent(pending, forKey: .pending)
+        try c.encode(entries, forKey: .entries)
+    }
 
     mutating func begin(_ mode: Mode, _ reading: Reading) -> Bool {
         guard pending == nil, reading.valid, reading.power == .battery else { return false }
@@ -151,42 +290,21 @@ struct Notebook: Codable, Equatable {
     mutating func finish(_ reading: Reading) -> Bool {
         guard let pending, reading.valid else { return false }
         let run = Run(start: pending.reading, end: reading)
-        if pending.mode == .idle { idle = run } else { mirror = run }
+        entries.insert(Entry(mode: pending.mode, run: run), at: 0)
         self.pending = nil
         return true
     }
 
-    var difference: Double? {
-        guard let idle, let mirror, idle.start.lowPower == mirror.start.lowPower,
-              let a = idle.rate, let b = mirror.rate else { return nil }
-        return b - a
+    mutating func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
     }
 
-    func comparison(_ w: Words) -> String? {
-        guard let idle, let mirror else { return nil }
-        if idle.start.lowPower != mirror.start.lowPower {
-            return w("Сравните при одинаковом энергосбережении.", "Repeat with the same Low Power Mode setting.")
-        }
-        guard let difference else { return nil }
-        let sign = difference >= 0.05 ? "+" : ""
-        let value = abs(difference) < 0.05 ? 0 : difference
-        return "\(w("С трансляцией", "With mirroring"))  \(sign)\(w.decimal(value)) \(w.rateUnit)"
+    mutating func toggleOmission(_ id: UUID) {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].omitted.toggle()
     }
 
-    // Explicit allowlist. Do not serialize dates, pending samples, device
-    // information, free text, or the on-disk notebook into the share sheet.
-    func report(_ w: Words) -> String {
-        var lines = [w("Привет · Расход заряда iPhone", "Privet · iPhone battery drain")]
-        for mode in Mode.allCases {
-            guard let run = self[mode] else { continue }
-            lines += ["", mode.label(w), run.summary(w), run.estimate(w),
-                      "\(w("Питание", "Power"))  \(run.start.power.label(w)) → \(run.end.power.label(w))",
-                      "\(w("Нагрев системы", "Thermal state"))  \(run.start.heat.label(w)) → \(run.end.heat.label(w))",
-                      "\(w("Энергосбережение", "Low Power Mode"))  \(run.start.saver(w)) → \(run.end.saver(w))"]
-        }
-        if let comparison = comparison(w) { lines += ["", comparison] }
-        lines += ["", w("Оценка по двум ручным замерам за интервал. Расход всего телефона в процентных пунктах за час.",
-                        "Estimated whole-device drain in percentage points per hour from two manual readings per interval.")]
-        return lines.joined(separator: "\n")
+    func comparison(lowPower: Bool) -> Comparison {
+        Comparison(entries: entries, lowPower: lowPower)
     }
 }
