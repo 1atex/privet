@@ -22,17 +22,17 @@ struct Guide: View {
                             "Pair the PC separately via Bluetooth for calls and notifications. Allow system notifications for this PC in iPhone Bluetooth settings."),
                           systemImage: "bell")
                 }
-                Section(w("Расположение клавиш", "Keyboard layouts")) {
+                Section(w("Раскладка клавиатуры", "Keyboard layouts")) {
                     Text(w("Добавьте языки на iPhone в «Настройки → Основные → Клавиатура → Клавиатуры». Телефон выбирает символы по позициям физических клавиш.",
                            "Add languages in Settings → General → Keyboard → Keyboards. The iPhone maps physical key positions to characters."))
                     LabeledContent("Ctrl+K", value: w("Ввод с ПК", "Toggle PC input"))
                     LabeledContent("F6", value: w("Сменить язык только на iPhone", "Switch only the iPhone layout"))
-                    Text(w("Установите курсор в поле на iPhone. Попробуйте Ctrl+Пробел, Ctrl+Shift или левый Alt+Shift. Если Windows перехватывает сочетание, используйте F6.",
-                           "Focus a text field on iPhone. Try Ctrl+Space, Ctrl+Shift or left Alt+Shift. If Windows intercepts the shortcut, use F6."))
+                    Text(w("При включённом вводе в окне «Привета» смена языка Windows переключает iPhone на следующую клавиатуру. Если языки расходятся, нажмите F6. Лучше всего работают две раскладки в одинаковом порядке.",
+                           "With PC input on and Privet focused, switching languages in Windows cycles the iPhone keyboard. Use F6 to realign them. Two matching layouts work best."))
                 }
                 Section(w("Честное сравнение", "Comparable readings")) {
-                    Text(w("Проведите два одинаковых интервала по 15–30 минут. Меняйте только трансляцию. Следите, чтобы экран iPhone не заблокировался, а окно на ПК оставалось видимым.",
-                           "Run two matching 15–30 minute intervals, changing only mirroring. Keep your iPhone unlocked and the PC window visible."))
+                    Text(w("На ПК отключите «Эко», иначе показ остановится после двух минут без ввода. Проведите два одинаковых интервала по 15–30 минут. Меняйте только трансляцию. Следите, чтобы экран iPhone не заблокировался, а окно на ПК оставалось видимым.",
+                           "Turn off Eco on the PC to prevent a stop after two minutes without input. Run two matching 15–30 minute intervals, changing only mirroring. Keep your iPhone unlocked and the PC window visible."))
                     Text(w("Режим выбирается вручную. Программа видит только начало и конец. Зарядка между замерами, смена времени или нагрузки исказят оценку. Нагрев отражает состояние системы, без градусов.",
                            "You select the mode. Only the endpoints are sampled. Charging in between, changing the clock or workload may skew results. Thermal state is a system category, without degrees."))
                     Text(w("На iPhone хранится один старт и последний результат каждого режима. Новое завершение заменяет предыдущий результат. Данные не отправляются на ПК. Экспорт запускаете вы.",
