@@ -15,7 +15,8 @@
 
 ## Где взять сборки
 
-- Открой [Windows в GitHub Actions](https://github.com/1atex/privet/actions/workflows/windows.yml), выбери успешную сборку основной ветки и скачай артефакт Privet-windows-x64. Распакуй внешний архив, проверь хеш ZIP по инструкции и распакуй сам ZIP в постоянную папку. Первичная установка и регистрация звонков описаны в [гайде Windows](docs/windows.md).
+- В [Releases](https://github.com/1atex/privet/releases) скачай `Privet-windows-x64.zip` и файл `.sha256`. Проверь хеш и распакуй ZIP в постоянную папку. Для уже работающего клиента не регистрируй вторую копию поверх первой.
+- Чтобы получить сборку конкретного коммита, открой [Windows в GitHub Actions](https://github.com/1atex/privet/actions/workflows/windows.yml), выбери успешную сборку основной ветки и скачай артефакт Privet-windows-x64. Распакуй внешний архив, проверь хеш ZIP по инструкции и распакуй сам ZIP в постоянную папку. Первичная установка и регистрация звонков описаны в [гайде Windows](docs/windows.md).
 - [Сборка iOS](https://github.com/1atex/privet/actions/workflows/ios.yml) создаёт приложение для симулятора и неподписанный IPA. Для физического iPhone нужна своя подпись. [Инструкция для Xcode](ios/README.md) описывает установку, сохранение замеров и экспорт.
 
 ## Запуск

@@ -15,7 +15,7 @@ The Windows UI is in Russian. Screenshots are offline renders with synthetic dat
 
 ## Try it
 
-1. Download the Windows artifact from a successful [Windows workflow](https://github.com/1atex/privet/actions/workflows/windows.yml), or run `Build.cmd` from a source checkout. Extract the entire archive. Read the [installation guide](docs/windows.md) before registering the package.
+1. Download `Privet-windows-x64.zip` and its `.sha256` file from [Releases](https://github.com/1atex/privet/releases), get the Windows artifact from a successful [Windows workflow](https://github.com/1atex/privet/actions/workflows/windows.yml), or run `Build.cmd` from a source checkout. Extract the entire archive. Read the [installation guide](docs/windows.md) before registering the package.
 2. **For Bluetooth only**, pair your iPhone in Windows, register the local application for calls and open `Start-viewer.cmd`. The app starts with mirroring off. On the iPhone, allow system notifications and contact sync for this PC only if you want those features.
 3. **For screen control**, install Apple Mobile Device and FFmpeg. Enable Developer Mode on your own iPhone and obtain the matching Xcode developer image. Follow the [DDI and trust instructions](README.ru.md#сборка-и-привязка). Connect one unlocked phone over USB and approve the trust prompt. From this directory run `.\Start-viewer.cmd --bind-usb --mount`. Binding enables Wi-Fi connections for trusted computers. Keep the PC and iPhone on a trusted LAN.
 4. Choose **Экран → Подключить** or press **Ctrl+P**. The first frame can take several seconds. Click to tap, drag to swipe, scroll to move. Ctrl+P ends video, keyboard and system audio without unregistering Bluetooth. Alt+F4 exits.

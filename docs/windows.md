@@ -6,7 +6,7 @@ Use Windows 11 x64. The app has a Russian interface. Bluetooth and the Wi-Fi mir
 
 ## Portable build
 
-1. Download the Windows artifact from a **trusted run and commit** in [GitHub Actions](https://github.com/1atex/privet/actions/workflows/windows.yml), or build from source below. CI does not publish releases. Unzip the outer Actions artifact to get the portable ZIP and its checksum.
+1. Get `Privet-windows-x64.zip` and `Privet-windows-x64.zip.sha256` from [Releases](https://github.com/1atex/privet/releases). For an unreleased change, download the Windows artifact from a **trusted run and commit** in [GitHub Actions](https://github.com/1atex/privet/actions/workflows/windows.yml), or build from source below. CI does not publish releases. Unzip the outer Actions artifact to get the portable ZIP and its checksum.
 2. In Windows PowerShell, compare SHA-256 before extracting. Both files originate from the same build. The digest checks file integrity. Neither the EXEs nor the local AppX registration have a trusted publisher signature.
 3. Extract the inner ZIP into a **new, permanent local folder** writable only by you. Keep subfolders intact. Install the [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) if VCRUNTIME140.dll is missing.
 

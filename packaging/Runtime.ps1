@@ -44,10 +44,14 @@ function Assert-AppFiles {
     if (![IO.File]::Exists($Viewer)) { throw 'Missing viewer. Extract the whole ZIP or run Build.cmd.' }
     if (Test-Path -LiteralPath $PhoneDir) {
         foreach ($file in (Get-ChildItem -LiteralPath $PhoneDir -Force)) {
+            Assert-PlainPath $file.FullName
+            # Windows creates this hidden directory after AppX registration.
+            # Never enumerate, copy or modify its contents.
+            if ($file.PSIsContainer -and $file.Name -eq 'microsoft.system.package.metadata' -and
+                ($file.Attributes -band [IO.FileAttributes]::Hidden)) { continue }
             if ($file.PSIsContainer -or $file.Name -notin 'privet.exe','AppxManifest.xml','Logo.png','Small.png','Tile.png') {
                 throw "Unexpected package file: $($file.Name). Use a clean folder."
             }
-            Assert-PlainPath $file.FullName
         }
     }
 }

@@ -1,6 +1,8 @@
 name: Windows
 on:
   push:
+    branches: ['**']
+    paths-ignore: ['.github/workflows/ios.yml', 'ios/App/**', 'ios/Tests/**', 'ios/Model/**', 'ios/Privet.xcodeproj/**', 'ios/Package.swift']
   pull_request:
   workflow_dispatch:
 

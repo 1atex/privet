@@ -33,13 +33,33 @@ Assert-PlainPath $sandbox
 [void][IO.Directory]::CreateDirectory($sandbox)
 $source = Join-Path $sandbox 'input'
 $target = Join-Path $sandbox 'output'
+$Viewer = $source
+$PhoneDir = Join-Path $sandbox 'phone'
+$PhoneExe = Join-Path $PhoneDir 'privet.exe'
+$metadata = Join-Path $PhoneDir 'microsoft.system.package.metadata'
+$extra = Join-Path $PhoneDir 'unexpected'
 try {
     foreach ($word in 'first','second') {
         [IO.File]::WriteAllText($source,$word)
         Copy-PrivetFile $source $target
         if ([IO.File]::ReadAllText($target) -ne $word) { throw 'Copy mismatch.' }
     }
+    [void][IO.Directory]::CreateDirectory($metadata)
+    Expect-Failure { Assert-AppFiles }
+    [IO.File]::SetAttributes($metadata, [IO.FileAttributes]::Hidden)
+    Update-PrivetViewer
+    [IO.File]::WriteAllText($source, 'updated')
+    Update-PrivetViewer
+    if ([IO.File]::ReadAllText($PhoneExe) -ne 'updated') { throw 'Registered update failed.' }
+    [void][IO.Directory]::CreateDirectory($extra)
+    [IO.File]::SetAttributes($extra, [IO.FileAttributes]::Hidden)
+    Expect-Failure { Assert-AppFiles }
 } finally {
+    foreach ($dir in $extra,$metadata) {
+        if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
+    }
+    [IO.File]::Delete($PhoneExe)
+    if ([IO.Directory]::Exists($PhoneDir)) { [IO.Directory]::Delete($PhoneDir) }
     [IO.File]::Delete($source)
     [IO.File]::Delete($target)
     [IO.Directory]::Delete($sandbox)
