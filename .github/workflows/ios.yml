@@ -1,0 +1,86 @@
+name: iOS companion
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privet-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: ios
+        shell: bash
+    steps:
+      - name: Check out iOS sources only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ios
+          fetch-depth: 1
+      - name: Validate project and run model tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          plutil -lint App/Info.plist App/PrivacyInfo.xcprivacy Privet.xcodeproj/project.pbxproj
+          swift test
+      - name: Build simulator and unsigned device apps
+        run: |
+          set -euo pipefail
+          for sdk in iphonesimulator iphoneos; do
+            destination="generic/platform=iOS"
+            if [[ "$sdk" == iphonesimulator ]]; then
+              destination="generic/platform=iOS Simulator"
+            fi
+            xcodebuild -project Privet.xcodeproj -scheme Privet -configuration Release \
+              -sdk "$sdk" -destination "$destination" -derivedDataPath "$RUNNER_TEMP/$sdk" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+            app="$RUNNER_TEMP/$sdk/Build/Products/Release-$sdk/Privet.app"
+            test -x "$app/Privet"
+            test -f "$app/PrivacyInfo.xcprivacy"
+            test -f "$app/Assets.car"
+            plutil -lint "$app/Info.plist"
+            test "$(plutil -extract DTPlatformName raw "$app/Info.plist")" = "$sdk"
+            test ! -f "$app/embedded.mobileprovision"
+            test ! -d "$app/_CodeSignature"
+          done
+      - name: Package only the two verified bundles
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/privet-output"
+          payload="$RUNNER_TEMP/staging/Payload"
+          mkdir -p "$out" "$payload"
+          ditto -c -k --norsrc --keepParent \
+            "$RUNNER_TEMP/iphonesimulator/Build/Products/Release-iphonesimulator/Privet.app" \
+            "$out/Privet-Simulator.zip"
+          ditto "$RUNNER_TEMP/iphoneos/Build/Products/Release-iphoneos/Privet.app" "$payload/Privet.app"
+          ditto -c -k --norsrc --keepParent "$payload" "$out/Privet-Unsigned.ipa"
+          cd "$out"
+          unzip -tq Privet-Unsigned.ipa
+          unzip -tq Privet-Simulator.zip
+          shasum -a 256 Privet-Unsigned.ipa Privet-Simulator.zip > SHA256SUMS
+      - name: Upload unsigned builds
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Privet-iOS-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/privet-output/Privet-Unsigned.ipa
+            ${{ runner.temp }}/privet-output/Privet-Simulator.zip
+            ${{ runner.temp }}/privet-output/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
