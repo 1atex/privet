@@ -3,6 +3,8 @@ target/
 local/
 dist/
 .build/
+*.xcresult/
+*.dSYM/
 .venv/
 __pycache__/
 *.pyc
@@ -25,6 +27,8 @@ xcuserdata/
 .env.*
 *.log
 *.trace
+*.etl
+*.csv
 *.pcap*
 *.dmp
 *.bmp
