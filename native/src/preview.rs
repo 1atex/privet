@@ -69,8 +69,21 @@ fn sample(page: Page, scene: &str) -> Hub {
     hub.page = page;
     match page {
         Page::Mirror => {
-            hub.stopped = scene == "paused";
+            hub.stopped = matches!(scene, "paused" | "reading");
+            if scene == "reading" {
+                hub.exchange.still = Some(gradient());
+            }
             hub.exchange.audio = scene == "mirror";
+            if scene == "session" {
+                hub.exchange.menu = true;
+                hub.exchange.audio = true;
+                hub.exchange.stats.seconds = 823;
+                hub.exchange.stats.fps = [
+                    16, 18, 16, 19, 25, 30, 47, 56, 60, 58, 50, 37, 29, 25, 5, 0, 1, 1, 4, 0, 15,
+                    32, 55, 59, 60, 58, 54, 49, 59, 60,
+                ];
+                hub.exchange.reading = Some(("32,1 °C · 1,94 Вт · 76%".into(), Instant::now()));
+            }
             hub.mirror_status = if scene == "paused" {
                 "Пауза · Ctrl+P"
             } else {
@@ -277,6 +290,8 @@ unsafe fn render_size(dir: &Path, frame: &Frame, w: u32, h: u32, scale: f32) -> 
         ("mini", Page::Mirror),
         ("paused", Page::Mirror),
         ("mirror", Page::Mirror),
+        ("session", Page::Mirror),
+        ("reading", Page::Mirror),
         ("calls", Page::Calls),
         ("history", Page::Calls),
         ("incoming", Page::Calls),
@@ -299,7 +314,7 @@ unsafe fn render_size(dir: &Path, frame: &Frame, w: u32, h: u32, scale: f32) -> 
             h,
             scale,
             &layout,
-            matches!(scene, "mirror" | "mini").then_some(frame),
+            matches!(scene, "mirror" | "mini" | "session" | "reading").then_some(frame),
             1,
             None,
             None,

@@ -2,11 +2,11 @@
 use crate::bridge::Bridge;
 use std::time::{Duration, Instant};
 use windows::{
-    core::{w, HSTRING},
+    core::w,
     Win32::{
         Foundation::*,
         System::{DataExchange::*, Memory::*},
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::Input::KeyboardAndMouse::*,
     },
 };
 
@@ -179,8 +179,18 @@ pub enum Command {
     Background,
     Follow,
     Eco,
+    Timeout(u64),
+    FocusPause,
 }
 impl Command {
+    pub fn edit_key(key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Self> {
+        match (key, ctrl, shift) {
+            (VK_INSERT, true, false) => Some(Self::Copy),
+            (VK_INSERT, false, true) => Some(Self::Paste),
+            (VK_DELETE, false, true) => Some(Self::Cut),
+            _ => None,
+        }
+    }
     pub fn from_key(key: VIRTUAL_KEY, shift: bool) -> Option<Self> {
         match (key, shift) {
             (VK_C, false) => Some(Self::Copy),
@@ -195,78 +205,13 @@ impl Command {
     }
 }
 
-struct Menu(HMENU);
-impl Drop for Menu {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
-}
-
-pub unsafe fn popup(
-    hwnd: HWND,
-    keyboard: bool,
-    audio: bool,
-    background: bool,
-    prefs: crate::policy::Preferences,
-) -> windows::core::Result<Option<Command>> {
-    let menu = Menu(CreatePopupMenu()?);
-    let commands = [
-        (Command::Paste, "Вставить на iPhone\tCtrl+V"),
-        (Command::Push, "В буфер iPhone\tCtrl+Shift+V"),
-        (Command::Copy, "Скопировать выделенное с iPhone\tCtrl+C"),
-        (Command::Read, "Из буфера iPhone\tCtrl+Shift+C"),
-        (Command::Measure, "Температура и мощность\tCtrl+B"),
-        (Command::Keyboard, "Ввод с ПК · раскладка iPhone\tCtrl+K"),
-        (Command::Follow, "Переключать язык вслед за Windows"),
-        (Command::Language, "Сменить язык только на iPhone\tF6"),
-        (Command::Audio, "Звук iPhone\tCtrl+M"),
-        (Command::Eco, "Эко · стоп через 2 мин без ввода"),
-        (
-            Command::Background,
-            "Не останавливать трансляцию в фоне при включённом звуке",
-        ),
-    ];
-    for (i, (_, label)) in commands.iter().enumerate() {
-        if matches!(i, 2 | 4 | 5 | 9) {
-            AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
-        }
-        let checked = (commands[i].0 == Command::Keyboard && keyboard)
-            || (commands[i].0 == Command::Audio && audio)
-            || (commands[i].0 == Command::Background && background)
-            || (commands[i].0 == Command::Eco && prefs.eco)
-            || (commands[i].0 == Command::Follow && prefs.follow);
-        let flags = if commands[i].0 == Command::Language && !keyboard {
-            MF_STRING | MF_GRAYED
-        } else if checked {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        AppendMenuW(menu.0, flags, i + 1, &HSTRING::from(*label))?;
-    }
-    let mut at = POINT::default();
-    GetCursorPos(&mut at)?;
-    let id = TrackPopupMenu(
-        menu.0,
-        TPM_NONOTIFY | TPM_RETURNCMD,
-        at.x,
-        at.y,
-        None,
-        hwnd,
-        None,
-    )
-    .0;
-    Ok(id
-        .checked_sub(1)
-        .and_then(|i| commands.get(i as usize))
-        .map(|c| c.0))
-}
-
 #[derive(Default)]
 pub struct Exchange {
+    // Kept separate from App.frame so live input can never target a still image.
+    pub still: Option<crate::bridge::Frame>,
     pub menu: bool,
+    pub stats: crate::policy::Stats,
+    pub reading: Option<(String, Instant)>,
     pub keyboard: crate::keyboard::Keyboard,
     attaching: bool,
     pub audio: bool,
@@ -277,7 +222,7 @@ pub struct Exchange {
     pub eco_stop: bool,
     pending: Option<(Command, u32)>,
     notice: Option<(String, bool, Instant)>,
-    measuring: bool,
+    pub measuring: bool,
 }
 impl Exchange {
     pub fn label(&self) -> Option<(&str, bool)> {
@@ -311,25 +256,37 @@ impl Exchange {
     }
     pub fn start(&mut self, hwnd: HWND, bridge: &Bridge, cmd: Command) {
         self.release_keys(bridge);
-        if matches!(cmd, Command::Eco | Command::Follow) {
-            if cmd == Command::Eco {
-                self.prefs.eco = !self.prefs.eco;
-                if self.prefs.eco {
-                    self.background = false;
+        if matches!(
+            cmd,
+            Command::Eco | Command::Follow | Command::FocusPause | Command::Timeout(_)
+        ) {
+            match cmd {
+                Command::FocusPause => self.prefs.focus_pause = !self.prefs.focus_pause,
+                Command::Follow => {
+                    self.prefs.follow = !self.prefs.follow;
+                    self.languages.detach();
+                    if self.keyboard.enabled {
+                        self.languages.observe(
+                            unsafe { GetKeyboardLayout(0) }.0 as usize as u16,
+                            self.prefs.follow,
+                        );
+                    }
                 }
-                self.info(if self.prefs.eco {
-                    "Эко · стоп через 2 мин без ввода"
-                } else {
-                    "Стоп по бездействию выключен"
-                });
-            } else {
-                self.prefs.follow = !self.prefs.follow;
-                self.languages.detach();
-                self.info(if self.prefs.follow {
-                    "Язык вслед за ПК · F6 для коррекции"
-                } else {
-                    "Смена языка вручную · F6"
-                });
+                Command::Timeout(secs @ (0 | 30 | 120 | 300)) => {
+                    self.prefs.eco = secs != 0;
+                    if secs != 0 {
+                        self.prefs.timeout = secs;
+                        self.background = false;
+                    }
+                }
+                Command::Eco => {
+                    self.prefs.eco = !self.prefs.eco;
+                    if self.prefs.eco {
+                        self.background = false;
+                    }
+                    self.info(self.prefs.eco_label());
+                }
+                _ => return,
             }
             if self.prefs.save().is_err() {
                 self.fail("Не удалось сохранить настройки");
@@ -403,6 +360,8 @@ impl Exchange {
             | Command::Language
             | Command::Audio
             | Command::Eco
+            | Command::Timeout(_)
+            | Command::FocusPause
             | Command::Follow
             | Command::Background => {
                 unreachable!()
@@ -481,10 +440,14 @@ impl Exchange {
                 return true;
             }
         }
-        if self.measuring && self.pending.is_none() && self.notice.is_none() {
+        if self.measuring {
             if let Some(reading) = bridge.take_measurement() {
                 self.measuring = false;
-                self.notice = Some((reading, true, Instant::now() + Duration::from_secs(6)));
+                let now = Instant::now();
+                self.reading = Some((reading.clone(), now));
+                if !self.menu && self.pending.is_none() {
+                    self.notice = Some((reading, true, now + Duration::from_secs(6)));
+                }
                 return true;
             }
         }
@@ -503,6 +466,22 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_selection_chords_leave_navigation_alone() {
+        assert_eq!(
+            Command::edit_key(VK_INSERT, true, false),
+            Some(Command::Copy)
+        );
+        assert_eq!(
+            Command::edit_key(VK_INSERT, false, true),
+            Some(Command::Paste)
+        );
+        assert_eq!(
+            Command::edit_key(VK_DELETE, false, true),
+            Some(Command::Cut)
+        );
+        assert_eq!(Command::edit_key(VK_DELETE, true, true), None);
+    }
     #[test]
     fn roundtrip_russian_and_surrogate_pair() {
         let src = "Привет 👋\nстрока 2";

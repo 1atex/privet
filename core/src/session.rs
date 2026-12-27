@@ -16,7 +16,7 @@ use std::{
     thread,
 };
 use tokio::{
-    sync::Notify,
+    sync::{Notify, watch},
     time::{Duration, Instant, sleep, timeout},
 };
 
@@ -40,16 +40,46 @@ impl Settings {
 }
 #[derive(Default)]
 struct Queue {
-    pending: Mutex<VecDeque<Input>>,
+    // Closed until the first frame of this session. A disconnected client
+    // must not retain input or clipboard contents for a later connection.
+    pending: Mutex<Option<VecDeque<Input>>>,
     ready: Notify,
     stop: Notify,
     settings: tokio::sync::watch::Sender<Settings>,
 }
 impl Queue {
+    fn open(&self, expected: Settings) {
+        let current = self.settings.borrow();
+        if !current.paused() && *current == expected {
+            *self.pending.lock().unwrap() = Some(VecDeque::new());
+        }
+    }
+    fn close(&self) {
+        *self.pending.lock().unwrap() = None;
+    }
+    fn change(&self, edit: impl FnOnce(&mut Settings)) {
+        self.settings.send_if_modified(|settings| {
+            let before = *settings;
+            edit(settings);
+            if before == *settings {
+                return false;
+            }
+            self.close();
+            true
+        });
+    }
     fn push(&self, input: Input) {
-        let mut q = self.pending.lock().unwrap();
+        let mut slot = self.pending.lock().unwrap();
+        let Some(q) = slot.as_mut() else { return };
         if matches!(input, Input::Move(_)) && matches!(q.back(), Some(Input::Move(_))) {
             q.pop_back();
+        }
+        if matches!(
+            input,
+            Input::ReleaseKeys | Input::Key(_, false) | Input::Keyboard(_)
+        ) && q.back() == Some(&input)
+        {
+            return;
         }
         if q.len() >= 48
             && !matches!(
@@ -70,11 +100,59 @@ impl Queue {
     }
     async fn next(&self) -> Input {
         loop {
-            if let Some(cmd) = self.pending.lock().unwrap().pop_front() {
+            if let Some(cmd) = self
+                .pending
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(VecDeque::pop_front)
+            {
                 return cmd;
             }
             self.ready.notified().await;
         }
+    }
+}
+
+// Do not reserve the process-wide tunnel or truncate the owner's log while
+// paused. A CLI diagnostic may temporarily own the lock when we resume.
+async fn ready_session<G>(
+    q: &Queue,
+    changes: &mut watch::Receiver<Settings>,
+    owner: &mut Option<G>,
+    mut acquire: impl FnMut() -> Result<G>,
+    status: impl Fn(&'static str),
+) -> Option<Settings> {
+    loop {
+        let settings = *changes.borrow_and_update();
+        if settings.paused() {
+            *owner = None;
+            status(if settings.manual {
+                "Пауза · Ctrl+P"
+            } else {
+                "Автопауза"
+            });
+            tokio::select! {
+                biased;
+                _ = q.stop.notified() => return None,
+                _ = changes.changed() => continue,
+            }
+        }
+        if owner.is_none() {
+            match acquire() {
+                Ok(guard) => *owner = Some(guard),
+                Err(_) => {
+                    status("Сеанс занят · повтор через 2 с");
+                    tokio::select! {
+                        biased;
+                        _ = q.stop.notified() => return None,
+                        _ = changes.changed() => continue,
+                        _ = sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            }
+        }
+        return Some(settings);
     }
 }
 
@@ -84,7 +162,7 @@ pub struct Client {
 }
 impl Client {
     pub fn toggle_pause(&self) {
-        self.queue.settings.send_modify(|s| {
+        self.queue.change(|s| {
             s.manual = !s.manual;
             if s.manual {
                 s.audio = false;
@@ -95,20 +173,13 @@ impl Client {
         self.queue.settings.borrow().manual
     }
     pub fn set_hidden(&self, hidden: bool) {
-        self.queue.settings.send_if_modified(|s| {
-            let before = s.paused();
-            s.hidden = hidden;
-            before != s.paused()
-        });
+        self.queue.change(|s| s.hidden = hidden);
     }
     pub fn set_audio(&self, audio: bool) {
-        self.queue.settings.send_if_modified(|s| {
-            if s.manual {
-                return false;
+        self.queue.change(|s| {
+            if !s.manual {
+                s.audio = audio;
             }
-            let changed = s.audio != audio;
-            s.audio = audio;
-            changed
         });
     }
     pub fn audio_enabled(&self) -> bool {
@@ -133,10 +204,6 @@ impl Client {
         }
         let mut pause = q.settings.subscribe();
         let worker = thread::spawn(move || {
-            let Ok(_lock) = device::guard() else {
-                emit(Event::Status("Сеанс уже занят"));
-                return;
-            };
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -145,23 +212,23 @@ impl Client {
                 emit(Event::Status("Ошибка запуска"));
                 return;
             };
-            let log = std::fs::File::create(device::state().join("session.log")).ok();
             let start = Instant::now();
-            let record = |s: &str| {
+            let record_to = |log: &Option<std::fs::File>, s: &str| {
                 if let Some(mut f) = log.as_ref() {
                     let _ = writeln!(f, "{}s {s}", start.elapsed().as_secs());
                 }
             };
+            let mut owner = None;
+            let acquire = || {
+                let guard = device::guard()?;
+                let log = std::fs::File::create(device::state().join("session.log")).ok();
+                Ok((guard, log))
+            };
             rt.block_on(async {
                 let mut retry=1;
-                loop {
+                while let Some(settings) = ready_session(&q, &mut pause, &mut owner, acquire, |s| emit(Event::Status(s))).await {
+                    let record = |s: &str| record_to(&owner.as_ref().unwrap().1, s);
                     let status=|s:&'static str|{record(s);emit(Event::Status(s))};
-                    let settings=*pause.borrow_and_update();
-                    if settings.paused(){
-                        retry=1;
-                        status(if settings.manual{"Пауза · Ctrl+P"}else{"Автопауза"});
-                        tokio::select!{_=q.stop.notified()=>break,_=pause.changed()=>continue}
-                    }
                     let begin=Instant::now();
                     let prepared=tokio::select!{
                         biased;
@@ -173,33 +240,34 @@ impl Client {
                         let mut clipboard_ad=ad.clone();
                         let mut clipboard_rsd=rsd.clone();
                         status("Ждём первый кадр");
-                        q.pending.lock().unwrap().clear();
                         let rotation=Cell::new(0);
                         let first_frame=Notify::new();
                         let new_frame=Notify::new();
                         let mut count=0u64;
                         let mut stamp=Instant::now();
                         let mut finishing=false;
+                        let mut changed=false;
                         if let Some(stream) = audio.as_ref() {
                             record(stream.status);
                             emit(Event::Audio("Звук iPhone включён"));
                         }
                         tokio::select!{
+                            biased;
                             _=q.stop.notified()=>finishing=true,
-                            _=pause.changed()=>(),
+                            _=pause.changed()=>changed=true,
                             _=async{
                                 if let Some(stream)=audio.as_mut(){
                                     let _=(&mut stream.task).await;
                                 }else{std::future::pending::<()>().await}
                             }=>{
-                                q.settings.send_modify(|s|s.audio=false);
+                                q.change(|s|s.audio=false);
                                 record("Audio stopped");
                                 emit(Event::Audio("Звук отключён · ошибка потока"));
                             }
                             _=media.frames(|pixels|{
                                 count+=1;
                                 new_frame.notify_one();
-                                if count==1{first_frame.notify_one();}
+                                if count==1{q.open(settings);first_frame.notify_one();}
                                 if count==1 || stamp.elapsed()>=Duration::from_secs(15){
                                     stamp=Instant::now();record(&format!("BGRA {count}"));
                                 }
@@ -218,27 +286,37 @@ impl Client {
                                             record(if attached{"Keyboard attached"}else{"Keyboard unavailable"});
                                             emit(Event::Keyboard(attached));
                                         }
-                                        if !attached{let _=timeout(Duration::from_secs(1),controls.detach()).await;}
+                                        if !attached && !matches!(timeout(Duration::from_secs(1),controls.detach()).await,Ok(Ok(()))){
+                                            // The keyboard may still be registered. Do not send
+                                            // additional keys on a partially detached service.
+                                            break;
+                                        }
                                         continue;
                                     }
                                     if let Input::Clipboard(request)=input {
+                                        let had_keyboard = controls.keyboard.is_some();
                                         let response=timeout(Duration::from_secs(5),crate::clipboard::execute(
                                             request,&mut controls,&mut clipboard_ad,&mut clipboard_rsd
                                         )).await;
-                                        if response.is_err(){
-                                            let _=timeout(Duration::from_millis(500),controls.detach()).await;
-                                            emit(Event::Keyboard(false));
-                                        }
+                                        let reset = response.is_err() || (!had_keyboard && controls.keyboard.is_some())
+                                            || (matches!(response, Ok(Err(_)))
+                                            && !matches!(timeout(Duration::from_millis(500),controls.release_keys()).await,Ok(Ok(()))));
                                         emit(Event::Clipboard(response.unwrap_or(Err("Нет ответа буфера iPhone"))));
+                                        if reset {
+                                            emit(Event::Keyboard(false));
+                                            if !matches!(timeout(Duration::from_millis(500),controls.detach()).await,Ok(Ok(()))){
+                                                break;
+                                            }
+                                        }
                                         continue;
                                     }
                                     if !matches!(timeout(Duration::from_secs(8),controls.dispatch(input)).await,Ok(Ok(()))){break}
                                 }
                             }=>record("HID stopped"),
                         }
+                        q.close();
                         status("Сеанс завершён");
                         drop(audio);
-                        q.pending.lock().unwrap().clear();
                         // Independent sockets. Do not leave the encoder running
                         // while a slow input service is releasing its state.
                         let _=tokio::join!(
@@ -246,10 +324,10 @@ impl Client {
                             timeout(Duration::from_millis(900),controls.release())
                         );
                         if finishing {break}
-                        if pause.borrow().paused() || settings!=*pause.borrow(){retry=1;continue}
+                        if changed || pause.has_changed().unwrap_or(true){retry=1;continue}
                         if count>0 && begin.elapsed()>Duration::from_secs(35){retry=1;}
                     } else if settings.audio {
-                        q.settings.send_modify(|s|s.audio=false);
+                        q.change(|s|s.audio=false);
                         record("Audio session unavailable");
                         emit(Event::Audio("Нет звука · возврат к видео"));
                         continue;
@@ -260,7 +338,9 @@ impl Client {
                 }
             });
             rt.shutdown_timeout(Duration::from_millis(300));
-            record("closed");
+            if let Some((_, log)) = &owner {
+                record_to(log, "closed");
+            }
         });
         Self {
             queue,
@@ -270,6 +350,7 @@ impl Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        self.queue.close();
         self.queue.stop.notify_one();
         if let Some(t) = self.worker.take() {
             let _ = t.join();
@@ -593,12 +674,14 @@ mod tests {
     #[test]
     fn key_release_survives_backpressure() {
         let q = Queue::default();
+        q.open(Settings::default());
         for _ in 0..60 {
             q.push(Input::Key(4, true));
         }
         q.push(Input::Key(4, false));
         q.push(Input::ReleaseKeys);
-        let mut pending = q.pending.lock().unwrap();
+        let mut slot = q.pending.lock().unwrap();
+        let pending = slot.as_mut().unwrap();
         assert_eq!(pending.pop_back(), Some(Input::ReleaseKeys));
         assert_eq!(pending.pop_back(), Some(Input::Key(4, false)));
         assert_eq!(pending.len(), 48);
@@ -606,6 +689,7 @@ mod tests {
     #[tokio::test]
     async fn language_switch_stays_ordered_when_input_is_backed_up() {
         let q = Queue::default();
+        q.open(Settings::default());
         let next_layout = || Input::Chord {
             modifier: 0xe0,
             key: 0x2c,
@@ -619,7 +703,8 @@ mod tests {
         for _ in 0..48 {
             assert_eq!(q.next().await, Input::Key(4, true));
         }
-        let pending = q.pending.lock().unwrap();
+        let slot = q.pending.lock().unwrap();
+        let pending = slot.as_ref().unwrap();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0], Input::ReleaseKeys);
         assert_eq!(pending[1], next_layout());
@@ -628,6 +713,7 @@ mod tests {
     #[tokio::test]
     async fn coalesce_only_motion() {
         let q = Queue::default();
+        q.open(Settings::default());
         q.push(Input::Down((0., 0.)));
         for i in 1..=100 {
             q.push(Input::Move((i as f32 / 100., 0.)));
@@ -636,5 +722,68 @@ mod tests {
         assert_eq!(q.next().await, Input::Down((0., 0.)));
         assert_eq!(q.next().await, Input::Move((1., 0.)));
         assert_eq!(q.next().await, Input::Up((1., 0.)));
+    }
+
+    #[tokio::test]
+    async fn pause_discards_input_and_reopening_requires_a_fresh_frame() {
+        let q = Queue::default();
+        q.push(Input::Button("home".to_owned()));
+        assert!(q.pending.lock().unwrap().is_none());
+        q.open(Settings::default());
+        q.push(Input::Key(4, true));
+        q.push(Input::Clipboard(crate::Transfer::Cut));
+        q.change(|s| s.hidden = true);
+        q.open(Settings::default());
+        q.push(Input::ReleaseKeys);
+        assert!(q.pending.lock().unwrap().is_none());
+        q.change(|s| s.hidden = false);
+        q.push(Input::Button("lock".to_owned()));
+        q.open(Settings::default());
+        q.push(Input::Key(6, true));
+        assert_eq!(q.next().await, Input::Key(6, true));
+    }
+
+    #[tokio::test]
+    async fn pause_releases_owner_without_trying_to_connect_and_stop_interrupts_wait() {
+        let q = Queue::default();
+        let mut changes = q.settings.subscribe();
+        q.change(|s| s.manual = true);
+        let mut owner = Some(());
+        let result = ready_session(
+            &q,
+            &mut changes,
+            &mut owner,
+            || panic!("paused session tried to acquire a lock"),
+            |_| q.stop.notify_one(),
+        )
+        .await;
+        assert!(result.is_none() && owner.is_none());
+    }
+
+    #[tokio::test]
+    async fn busy_lock_is_cancellable_and_resume_acquires_fresh_owner() {
+        let q = Queue::default();
+        let mut changes = q.settings.subscribe();
+        let mut owner = None;
+        let result = ready_session(
+            &q,
+            &mut changes,
+            &mut owner,
+            || bail!("busy"),
+            |_| q.stop.notify_one(),
+        )
+        .await;
+        assert!(result.is_none());
+        q.change(|s| s.hidden = true);
+        let result = ready_session(
+            &q,
+            &mut changes,
+            &mut owner,
+            || Ok(42),
+            |_| q.change(|s| s.hidden = false),
+        )
+        .await;
+        assert_eq!(result, Some(Settings::default()));
+        assert_eq!(owner, Some(42));
     }
 }

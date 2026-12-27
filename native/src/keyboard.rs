@@ -1,6 +1,19 @@
 //! Keyboard input is opt-in and local to the mirror window. Forward Set 1
 //! positions, never Windows text, so iOS uses its own hardware layout.
 
+// Keep the physical keypad position even when Windows interprets it as
+// navigation (Num Lock off, or temporarily inverted with Shift). Use VK only
+// to distinguish those cases, never to infer the character being typed.
+const KEYPAD_NAV: u16 = 0x200;
+pub fn scan(code: u16, vk: u16) -> u16 {
+    match (code, vk) {
+        (0x47..=0x49 | 0x4b..=0x4d | 0x4f..=0x53, 0x0c | 0x21..=0x28 | 0x2d | 0x2e) => {
+            code | KEYPAD_NAV
+        }
+        _ => code,
+    }
+}
+
 fn usage(code: u16) -> Option<u16> {
     // The extended bit in lParam becomes bit 8 of the scan code.
     let key = match code {
@@ -66,6 +79,9 @@ fn chord(key: u16, ctrl: bool, shift: bool) -> (u16, u16, bool) {
         (END, _) => (COMMAND, if ctrl { DOWN } else { RIGHT }, shift),
         (BACKSPACE | DELETE | RIGHT..=UP, true) => (OPTION, key, shift),
         (0x1c, true) => (COMMAND, 0x1d, true), // Ctrl+Y -> Cmd+Shift+Z
+        (0x27 | 0x62, true) => (COMMAND, 0x27, shift), // Ctrl+0, including keypad
+        (0x56, true) => (COMMAND, 0x2d, shift), // keypad minus
+        (0x57, true) => (COMMAND, 0x2e, true), // keypad plus -> Cmd+Shift+=
         // A F G I L S U X Z and -/= (selection, search, formatting, zoom).
         (0x04 | 0x09 | 0x0a | 0x0c | 0x0f | 0x16 | 0x18 | 0x1b | 0x1d | 0x2d | 0x2e, true) => {
             (COMMAND, key, shift)
@@ -150,6 +166,7 @@ pub struct Keyboard {
     layout: LayoutGesture,
     pressed: u128,
     repeatable: u128,
+    navigation: u128,
     held: u128,
     shifted: bool,
 }
@@ -166,7 +183,9 @@ impl Keyboard {
         self.layout.event(scan, down, repeat)
     }
     pub fn next_layout(&self, mut send: impl Sink) {
-        if self.enabled {
+        // The caller resets physical state before a language change. Never
+        // inject a modifier into an outstanding key if asked out of turn.
+        if self.enabled && self.pressed == 0 && !self.shifted {
             send.shortcut(CONTROL, 0x2c, false);
         }
     }
@@ -185,10 +204,63 @@ impl Keyboard {
         }
     }
 
-    fn emit(&mut self, key: u16, ctrl: bool, shift: bool, repeat: bool, send: &mut impl Sink) {
+    fn emit(
+        &mut self,
+        scan: u16,
+        ctrl: bool,
+        shift: bool,
+        repeat: bool,
+        send: &mut impl Sink,
+    ) -> bool {
+        let Some(source) = usage(scan & !KEYPAD_NAV) else {
+            return false;
+        };
+        let bit = 1u128 << source;
+        if repeat {
+            if self.pressed & bit == 0 {
+                return false;
+            }
+        } else {
+            self.cancel_layout();
+            if self.pressed & bit != 0 {
+                return true;
+            }
+            self.pressed |= bit;
+            if scan & KEYPAD_NAV != 0 {
+                self.navigation |= bit;
+            }
+        }
+        // Pin the interpretation until key-up, even if Num Lock changes.
+        let keypad = self.navigation & bit != 0;
+        let key = if keypad {
+            // Keypad 5 (Clear) has no navigation equivalent.
+            let Some(target) = usage((scan & 0xff) | 0x100) else {
+                return true;
+            };
+            target
+        } else {
+            source
+        };
+        if repeat {
+            if self.repeatable & bit == 0 || !repeats(key, ctrl) {
+                // A modifier changed while a letter was held. Don't repeat a
+                // command (especially Cut) or leave a plain key repeating on iOS.
+                self.repeatable &= !bit;
+                self.release(source, send);
+                if self.held == 0 {
+                    self.shift(false, send);
+                }
+                return true;
+            }
+        } else if repeats(key, ctrl) {
+            self.repeatable |= bit;
+        }
         if ctrl || matches!(key, HOME | END) {
             // Complete each translated chord before returning. Do not apply a
             // synthetic Command/Option to an unrelated key still held on iOS.
+            // Windows can resume the previous key after a chord, even after
+            // Ctrl+Space changed its meaning. Require a fresh press instead.
+            self.repeatable &= bit;
             while self.held != 0 {
                 self.release(self.held.trailing_zeros() as u16, send);
             }
@@ -198,58 +270,45 @@ impl Keyboard {
         } else {
             // Keep normal rollover until Windows starts repeating. Thereafter
             // use discrete taps so iOS doesn't run a second repeat timer.
+            // A keypad alias fires as a tap. It must not stay held under
+            // another physical key's identity or revive a held arrow.
+            if keypad {
+                self.repeatable &= !(1u128 << key);
+            }
             self.release(key, send);
             self.shift(shift, send);
             self.held |= 1u128 << key;
             send.key(key, true);
-            if repeat {
+            if keypad || !repeats(key, false) {
+                // Ignoring WM_KEYDOWN repeats is insufficient for Enter, Tab,
+                // etc. if iOS starts its own repeat while the key stays down.
+                self.release(key, send);
+                if self.held == 0 {
+                    self.shift(false, send);
+                }
+            } else if repeat {
                 self.release(key, send);
             }
         }
+        true
     }
 
     pub fn down(&mut self, scan: u16, ctrl: bool, shift: bool, mut send: impl Sink) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        let Some(key) = usage(scan) else { return false };
-        let bit = 1u128 << key;
-        if self.pressed & bit == 0 {
-            self.pressed |= bit;
-            if repeats(key, ctrl) {
-                self.repeatable |= bit;
-            }
-            self.emit(key, ctrl, shift, false, &mut send);
-        }
-        true
+        self.enabled && self.emit(scan, ctrl, shift, false, &mut send)
     }
 
     /// Called only for WM_KEYDOWN with bit 30 set, after the same focus,
     /// modifier and mirror checks as down(). No local command is retriggered.
     pub fn repeat(&mut self, scan: u16, ctrl: bool, shift: bool, mut send: impl Sink) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        let Some(key) = usage(scan) else { return false };
-        let bit = 1u128 << key;
-        if self.pressed & bit == 0 {
-            return false;
-        }
-        if self.repeatable & bit != 0 && repeats(key, ctrl) {
-            self.emit(key, ctrl, shift, true, &mut send);
-        } else {
-            // A modifier changed while a letter was held. Don't repeat a
-            // command (especially Cut) or leave a plain key repeating on iOS.
-            self.release(key, &mut send);
-        }
-        true
+        self.enabled && self.emit(scan, ctrl, shift, true, &mut send)
     }
 
     pub fn up(&mut self, scan: u16, _ctrl: bool, shift: bool, mut send: impl Sink) {
-        if let Some(key) = usage(scan) {
+        if let Some(key) = usage(scan & !KEYPAD_NAV) {
             let bit = 1u128 << key;
             self.pressed &= !bit;
             self.repeatable &= !bit;
+            self.navigation &= !bit;
             self.release(key, &mut send);
         }
         if !shift || self.pressed == 0 {
@@ -261,6 +320,7 @@ impl Keyboard {
         self.cancel_layout();
         self.pressed = 0;
         self.repeatable = 0;
+        self.navigation = 0;
         let active = self.held != 0 || self.shifted;
         self.held = 0;
         self.shifted = false;
@@ -424,8 +484,15 @@ mod tests {
             (0x2d, true, false, COMMAND, 27, false), // X
             (0x2c, true, false, COMMAND, 29, false), // Z
             (0x2c, true, true, COMMAND, 29, true),
-            (0x15, true, false, COMMAND, 29, true), // Y
-            (0x21, true, false, COMMAND, 9, false), // F
+            (0x15, true, false, COMMAND, 29, true),    // Y
+            (0x21, true, false, COMMAND, 9, false),    // F
+            (0x0b, true, false, COMMAND, 0x27, false), // 0
+            (0x52, true, false, COMMAND, 0x27, false), // keypad 0
+            (0x4a, true, false, COMMAND, 0x2d, false), // keypad minus
+            (0x4e, true, false, COMMAND, 0x2e, true),  // keypad plus
+            (scan(0x47, 0x24), true, true, COMMAND, UP, true),
+            (scan(0x4f, 0x23), false, true, COMMAND, RIGHT, true),
+            (scan(0x53, 0x2e), true, false, OPTION, DELETE, false),
             (0x147, false, false, COMMAND, LEFT, false),
             (0x14f, false, false, COMMAND, RIGHT, false),
             (0x147, false, true, COMMAND, LEFT, true),
@@ -538,6 +605,117 @@ mod tests {
             k.up(mapped, false, false, &mut check);
         }
         assert!(!remote.into_iter().any(|down| down));
+        assert!(!k.reset());
+    }
+
+    #[test]
+    fn keypad_navigation_follows_first_down_even_when_num_lock_changes() {
+        for (code, vk, key) in [
+            (0x48, 0x26, UP),
+            (0x50, 0x28, DOWN),
+            (0x4b, 0x25, LEFT),
+            (0x4d, 0x27, RIGHT),
+            (0x49, 0x21, 0x4b),
+            (0x51, 0x22, 0x4e),
+            (0x53, 0x2e, DELETE),
+        ] {
+            let mut k = enabled();
+            let mut events = vec![];
+            let mut send = |u, d| events.push((u, d));
+            let nav = scan(code, vk);
+            assert!(k.down(nav, false, false, &mut send));
+            k.repeat(code, false, false, &mut send);
+            k.up(code, false, false, &mut send);
+            k.down(code, false, false, &mut send);
+            k.repeat(nav, false, false, &mut send);
+            k.up(nav, false, false, &mut send);
+            let digit = usage(code).unwrap();
+            assert_eq!(
+                events,
+                [
+                    (key, true),
+                    (key, false),
+                    (key, true),
+                    (key, false),
+                    (digit, true),
+                    (digit, false),
+                    (digit, true),
+                    (digit, false)
+                ]
+            );
+            assert!(!k.reset());
+        }
+        assert_eq!(scan(0x147, 0x24), 0x147);
+        assert_eq!(scan(0x47, 0x67), 0x47);
+        assert_eq!(scan(0x1e, 0x25), 0x1e);
+        let mut k = enabled();
+        let clear = scan(0x4c, 0x0c);
+        k.down(clear, false, false, |_, _| panic!("typed keypad 5"));
+        k.repeat(0x4c, false, false, |_, _| panic!("typed keypad 5"));
+        k.up(0x4c, false, false, |_, _| panic!("unexpected release"));
+        assert!(!k.reset());
+    }
+
+    #[test]
+    fn one_shot_keys_release_without_waiting_for_windows() {
+        for code in [0x1c, 0x11c, 0x0f, 0x01, 0x3a, 0x152] {
+            let mut k = enabled();
+            let mut events = vec![];
+            let mut send = |u, d| events.push((u, d));
+            k.down(code, false, true, &mut send);
+            assert_eq!(k.held, 0);
+            assert!(!k.shifted);
+            k.repeat(code, false, true, &mut send);
+            k.up(code, false, false, &mut send);
+            let key = usage(code).unwrap();
+            assert_eq!(
+                events,
+                [(SHIFT, true), (key, true), (key, false), (SHIFT, false)]
+            );
+            assert!(!k.reset());
+        }
+    }
+
+    #[test]
+    fn switching_language_or_navigating_stops_previous_repeat() {
+        for (code, ctrl) in [(0x39, true), (0x147, false), (0x14d, true)] {
+            let mut k = enabled();
+            k.down(0x1e, false, true, |_, _| {});
+            k.next_layout(|_, _| panic!("switch overlapped held key"));
+            k.down(code, ctrl, false, |_, _| {});
+            k.up(code, false, false, |_, _| {});
+            k.repeat(0x1e, false, false, |_, _| panic!("resumed key"));
+            k.up(0x1e, false, false, |_, _| panic!("duplicate release"));
+            assert!(!k.reset());
+        }
+        let mut k = enabled();
+        k.down(0x2d, false, true, |_, _| {});
+        k.repeat(0x2d, true, true, |_, d: bool| assert!(!d));
+        k.repeat(0x2d, false, true, |_, _| panic!("resumed X"));
+        assert!(!k.reset());
+    }
+
+    #[test]
+    fn selecting_words_from_keypad_does_not_change_language() {
+        let mut k = enabled();
+        let left = scan(0x4b, 0x25);
+        let mut events = vec![];
+        let mut send = |u, d| events.push((u, d));
+        k.layout_event(0x1d, true, false);
+        k.layout_event(0x2a, true, false);
+        k.down(left, true, true, &mut send);
+        k.repeat(left, true, true, &mut send);
+        k.up(left, true, true, &mut send);
+        assert!(!k.layout_event(0x2a, false, false));
+        let expected = [
+            (OPTION, true),
+            (SHIFT, true),
+            (LEFT, true),
+            (LEFT, false),
+            (SHIFT, false),
+            (OPTION, false),
+        ];
+        assert_eq!(events, expected.repeat(2));
         assert!(!k.reset());
     }
 

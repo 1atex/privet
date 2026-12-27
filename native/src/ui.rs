@@ -2,6 +2,8 @@ use crate::bridge::Frame;
 use crate::sections::{Do, Hub, Page};
 #[path = "controls.rs"]
 mod controls;
+#[path = "dashboard.rs"]
+mod dashboard;
 #[path = "motion.rs"]
 mod motion;
 pub use motion::Motion;
@@ -42,6 +44,8 @@ pub enum Action {
     Test,
     Pin,
     Tools,
+    Extend,
+    Freeze,
     Quick(Command),
     Start,
     Pause,
@@ -54,7 +58,15 @@ impl Action {
                 self,
                 Self::Navigate(_)
                     | Self::Feature(_)
-                    | Self::Quick(Command::Eco)
+                    | Self::Quick(
+                        Command::Eco
+                            | Command::Measure
+                            | Command::Timeout(_)
+                            | Command::FocusPause
+                            | Command::Background
+                            | Command::Follow
+                    )
+                    | Self::Extend
                     | Self::Start
                     | Self::Pause
                     | Self::Panel
@@ -133,6 +145,8 @@ pub struct Layout {
     pinned: bool,
     visual: Option<motion::Visual>,
     deck: Option<Box2>,
+    tools: Option<Box2>,
+    warning: Option<Box2>,
     small: bool,
     keys: Vec<Key>,
     tabs: Vec<(Page, Box2)>,
@@ -140,13 +154,19 @@ pub struct Layout {
     sections: Option<pages::Sections>,
 }
 impl Layout {
-    fn start_button(&mut self) {
+    fn start_button(&mut self, still: bool) {
         let v = self.video;
         let width = (v.w - 16.).clamp(1., 184.);
-        let y = v.y + v.h / 2. - if v.h < 145. { 20. } else { 0. };
+        let y = if still {
+            v.y + v.h - 58.
+        } else {
+            v.y + v.h / 2. - if v.h < 145. { 20. } else { 0. }
+        };
         self.keys.push(Key {
             a: Action::Start,
-            label: if width < 137. {
+            label: if still && width >= 137. {
+                "Продолжить"
+            } else if width < 137. {
                 "Старт"
             } else {
                 "Подключить"
@@ -183,6 +203,9 @@ impl Layout {
         items.get(pos).or_else(|| items.first()).map(|k| k.0)
     }
     pub fn hit(&self, x: f32, y: f32) -> Option<Action> {
+        if self.warning.is_some_and(|r| r.contains(x, y)) {
+            return Some(Action::Extend);
+        }
         if let Some((page, _)) = self.tabs.iter().find(|(_, b)| b.contains(x, y)) {
             return Some(Action::Navigate(*page));
         }
@@ -278,6 +301,8 @@ impl Layout {
         Self {
             video,
             deck,
+            tools: None,
+            warning: None,
             focus: None,
             pinned: false,
             visual: None,
@@ -574,6 +599,19 @@ impl Painter {
             self.focus_ring(l);
             return self.target.EndDraw(None, None);
         }
+        let live = frame.is_some() && !hub.stopped;
+        if frame.is_none() {
+            self.bitmap = None;
+        }
+        if l.small && l.tools.is_some() {
+            self.target.BeginDraw();
+            self.target.Clear(Some(&rgb(BG)));
+            self.navigation(l, hub, hover, pressed);
+            self.controls(l, hub, live, fps, hover, pressed, testing);
+            self.focus_ring(l);
+            self.status_overlay(l, hub, w as f32 / d);
+            return self.target.EndDraw(None, None);
+        }
         if let Some(f) = frame {
             self.upload(f, serial)?;
         }
@@ -664,11 +702,30 @@ impl Painter {
                 self.text(rect(v.x, y + 68., v.w, 24.), 4, ACCENT, "iPhone 17 Pro");
             }
         }
-        self.controls(l, hub, frame.is_some(), fps, hover, pressed, testing);
+        if hub.exchange.still.is_some() {
+            let w = (v.w - 14.).clamp(0., 175.);
+            let badge = rect(v.x + (v.w - w) / 2., v.y + 12., w, 30.);
+            self.fill(badge, 15., 0xffd5a5);
+            self.text(
+                badge,
+                16,
+                BG,
+                if w >= 123. {
+                    "Стоп-кадр · F9"
+                } else {
+                    "Кадр · F9"
+                },
+            );
+        }
+        self.controls(l, hub, live, fps, hover, pressed, testing);
         self.focus_ring(l);
+        self.status_overlay(l, hub, w as f32 / d);
+        rt.EndDraw(None, None)
+    }
+    unsafe fn status_overlay(&self, l: &Layout, hub: &Hub, screen_width: f32) {
+        let v = l.video;
         if let Some(seconds) = hub.exchange.idle_warning.filter(|_| !hub.stopped) {
-            let width = (v.w - 10.).clamp(1., 282.);
-            let b = rect(v.x + (v.w - width) / 2., v.y + v.h - 70., width, 52.);
+            let Some(b) = l.warning else { return };
             self.fill(b, 17., 0xffd5a5);
             self.text(
                 b.inset(3.),
@@ -677,14 +734,17 @@ impl Painter {
                 &format!("Стоп через {seconds} с\nF7 · Продолжить"),
             );
         } else if let Some((text, ok)) = hub.exchange.label() {
-            let total = l.deck.map_or(w as f32 / d, |p| p.x);
+            let total = l.deck.map_or(screen_width, |p| p.x);
             let width = (total - 22.).clamp(0., 314.);
             let left = (v.x + v.w / 2. - width / 2.).clamp(0., (total - width).max(0.));
-            let toast = rect(left, v.y + v.h - 62., width, 48.);
+            let toast = if let Some(d) = l.tools.filter(|_| l.small) {
+                rect(d.x, d.y + 55. * d.h / 666., d.w, 48.)
+            } else {
+                rect(left, v.y + v.h - 62., width, 48.)
+            };
             self.fill(toast, 18., if ok { TEAL } else { 0xffb6bd });
             self.text(toast.inset(5.), 10, BG, text);
         }
-        rt.EndDraw(None, None)
     }
 }
 

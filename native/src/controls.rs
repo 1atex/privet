@@ -116,7 +116,9 @@ impl Painter {
     ) {
         use Action::*;
         let paused = hub.stopped;
-        if let Some(d) = l.deck {
+        if let Some(d) = l.tools {
+            self.dashboard(l, hub, d, ready, fps, hover, pressed);
+        } else if let Some(d) = l.deck {
             let s = d.h / 666.;
             let row = |x: f32, y: f32, w: f32, h: f32| rect(d.x + x, d.y + s * y, w, s * h);
             let ink = if ready { TEAL } else { 0xffd39b };
@@ -127,12 +129,17 @@ impl Painter {
                 "iPhone 17 Pro",
             );
             self.fill(row(3., 52., 8., 8.), 5., ink);
-            let status = if paused {
+            let status = if hub.exchange.still.is_some() {
+                "Стоп-кадр   ·   Esc, чтобы убрать".into()
+            } else if paused {
                 "Wi-Fi   ·   Сеанс остановлен".into()
             } else if !ready {
                 "Подключение…".into()
             } else if fps > 0 {
-                format!("Wi-Fi   ·   {fps} кадр/с")
+                format!(
+                    "Wi-Fi   ·   {fps} кадр/с   ·   {}",
+                    hub.exchange.stats.clock()
+                )
             } else {
                 "Wi-Fi   ·   Подключено".into()
             };
@@ -149,6 +156,7 @@ impl Painter {
                 Some(Min) => "Минимальная яркость",
                 Some(Pause) => "Ctrl+P",
                 Some(Panel) => "Мини   ·   F2 или ПКМ",
+                Some(Tools) => "Панель сеанса · F8",
                 _ => "",
             };
             let clipboard = match current {
@@ -179,6 +187,9 @@ impl Painter {
             self.fill(row(2., 592., d.w - 4., 1.), 0., LINE);
         }
         for k in &l.keys {
+            if l.tools.is_some() && k.a != Start {
+                continue;
+            }
             let enabled = k.a.available(ready);
             let hot = hover == Some(k.a) && enabled;
             let down = pressed == Some(k.a) && enabled;
@@ -240,13 +251,7 @@ impl Painter {
             }
             self.fill(b, rad.min(b.h * 0.5), color);
             let label = match k.a {
-                Quick(Command::Eco) => {
-                    if hub.exchange.prefs.eco {
-                        "Эко · 2 мин"
-                    } else {
-                        "Эко · выкл"
-                    }
-                }
+                Quick(Command::Eco) => hub.exchange.prefs.eco_label(),
                 Pause if paused => "Старт",
                 _ => k.label,
             };

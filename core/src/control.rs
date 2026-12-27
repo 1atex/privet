@@ -27,13 +27,23 @@ pub(crate) struct Keyboard {
     service: MainKeyboardService,
 }
 impl Keyboard {
-    async fn detach(mut self) -> Result<()> {
+    async fn detach(&mut self) -> Result<()> {
         let _ = self
             .driver
             .set_main_keyboard_usages(&mut self.service, [])
             .await;
         self.driver.remove_main_keyboard(&mut self.service).await?;
         Ok(())
+    }
+}
+// A repeat or a late release can race with a full-state report. The desired
+// key state is already in effect. Preserve genuine wire and service failures.
+fn key_result(down: bool, result: Result<(), MainKeyboardError>) -> Result<()> {
+    match (down, result) {
+        (_, Ok(()))
+        | (true, Err(MainKeyboardError::KeyAlreadyPressed))
+        | (false, Err(MainKeyboardError::KeyNotPressed)) => Ok(()),
+        (_, Err(error)) => Err(error.into()),
     }
 }
 const TAP_HOLD: Duration = Duration::from_millis(32);
@@ -264,13 +274,14 @@ impl Controls {
         Ok(())
     }
     async fn key_up(&mut self) -> Result<()> {
-        if let Some(b) = self.held.take()
+        if let Some(b) = self.held.as_ref()
             && b.down
         {
             self.hid
                 .send_button(12, b.pulse.code, ButtonState::Up)
                 .await?;
         }
+        self.held = None;
         Ok(())
     }
     pub async fn release(&mut self) {
@@ -283,13 +294,13 @@ impl Controls {
                 let _ = self.lift(None).await;
             },
             async {
-                if let Some(kb) = keyboard {
+                if let Some(mut kb) = keyboard {
                     let _ = kb.detach().await;
                 }
             }
         );
     }
-    async fn release_keys(&mut self) -> Result<()> {
+    pub(crate) async fn release_keys(&mut self) -> Result<()> {
         if let Some(kb) = self.keyboard.as_mut() {
             kb.driver
                 .set_main_keyboard_usages(&mut kb.service, [])
@@ -309,8 +320,11 @@ impl Controls {
         Ok(())
     }
     pub async fn detach(&mut self) -> Result<()> {
-        if let Some(kb) = self.keyboard.take() {
+        // Keep ownership during awaits. If a timeout or pause cancels this
+        // operation, release() must still have a handle for final cleanup.
+        if let Some(kb) = self.keyboard.as_mut() {
             kb.detach().await?;
+            self.keyboard = None;
         }
         Ok(())
     }
@@ -376,15 +390,12 @@ impl Controls {
                     return Ok(());
                 };
                 let key = KeyboardUsage::new(key)?;
-                if down {
-                    kb.driver
-                        .main_keyboard_key_down(&mut kb.service, key)
-                        .await?;
-                } else if let Err(e) = kb.driver.main_keyboard_key_up(&mut kb.service, key).await
-                    && e != MainKeyboardError::KeyNotPressed
-                {
-                    return Err(e.into());
-                }
+                let result = if down {
+                    kb.driver.main_keyboard_key_down(&mut kb.service, key).await
+                } else {
+                    kb.driver.main_keyboard_key_up(&mut kb.service, key).await
+                };
+                key_result(down, result)?;
             }
             Input::ReleaseKeys => self.release_keys().await?,
             Input::Clipboard(_) => anyhow::bail!("Clipboard needs an active RSD session"),
@@ -441,6 +452,13 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_key_edges_do_not_abort_a_session() {
+        assert!(key_result(true, Err(MainKeyboardError::KeyAlreadyPressed)).is_ok());
+        assert!(key_result(false, Err(MainKeyboardError::KeyNotPressed)).is_ok());
+        assert!(key_result(false, Err(MainKeyboardError::StillRegistered)).is_err());
+        assert!(key_result(true, Err(MainKeyboardError::KeyNotPressed)).is_err());
+    }
     #[test]
     fn late_swipe_samples_stop_at_endpoint() {
         for (from, to, duration_ms) in [

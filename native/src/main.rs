@@ -60,7 +60,8 @@ struct App {
     focus: Option<Action>,
     pressed: Option<Action>,
     finger: Option<(f32, f32)>,
-    wheel: Option<Instant>,
+    wheel: policy::Wheel,
+    timer_ms: u32,
     testing: Option<Instant>,
     fps: u32,
     frames: u32,
@@ -113,7 +114,8 @@ impl App {
             focus: None,
             pressed: None,
             finger: None,
-            wheel: None,
+            wheel: policy::Wheel::default(),
+            timer_ms: 100,
             testing: None,
             fps: 0,
             frames: 0,
@@ -122,9 +124,14 @@ impl App {
             idle: policy::Idle::default(),
         }
     }
-    fn visibility(&mut self, minimized: bool) {
+    fn visibility(&mut self, minimized: bool, foreground: bool) {
+        if minimized {
+            self.drop_still();
+        }
         self.visibility.eco = self.hub.exchange.prefs.eco;
-        let hidden = minimized || self.hub.page != Page::Mirror;
+        let hidden = minimized
+            || self.hub.page != Page::Mirror
+            || (self.hub.exchange.prefs.focus_pause && !foreground);
         if let Some(pause) = self.visibility.update(
             Instant::now(),
             hidden,
@@ -156,7 +163,13 @@ impl App {
         let running = !self.hub.stopped
             && self.hub.exchange.prefs.eco
             && !(self.hub.exchange.background && self.bridge.audio_enabled());
-        let next = self.idle.remaining(Instant::now(), running);
+        let now = Instant::now();
+        if self.finger.is_some() || self.pressed.is_some() {
+            self.idle.touch(now);
+        }
+        let next = self
+            .idle
+            .remaining(now, running.then_some(self.hub.exchange.prefs.timeout));
         if next == Some(0) {
             self.trigger(Action::Pause);
             self.hub.exchange.eco_stop = true;
@@ -173,6 +186,7 @@ impl App {
                 self.hub.exchange.stop_input(&self.bridge);
             }
             self.frame = None;
+            self.wheel = policy::Wheel::default();
             self.finger = None;
         } else if let Some(frame) = self.bridge.take_frame() {
             if self
@@ -194,15 +208,22 @@ impl App {
             self.frame = Some(frame);
             dirty = true;
         }
+        self.hub
+            .exchange
+            .stats
+            .update(Instant::now(), connected && !self.visibility.paused);
         self.connected = connected;
         if self.stamp.elapsed().as_secs_f32() >= 1. {
             if self.frame.is_none() {
                 self.hub.mirror_status = self.bridge.status();
             }
             self.fps = (self.frames as f32 / self.stamp.elapsed().as_secs_f32()).round() as u32;
+            if !self.hub.stopped {
+                self.hub.exchange.stats.sample(self.fps);
+            }
             self.frames = 0;
             self.stamp = Instant::now();
-            dirty |= !self.hub.stopped;
+            dirty |= !self.hub.stopped || self.hub.exchange.menu;
         }
         if self
             .testing
@@ -246,6 +267,10 @@ impl App {
     fn trigger(&mut self, a: Action) {
         match a {
             Action::Navigate(page) => {
+                if page != Page::Mirror {
+                    self.drop_still();
+                }
+                self.hub.exchange.menu = false;
                 self.cancel();
                 if page != Page::Mirror {
                     self.hub.exchange.stop_input(&self.bridge);
@@ -282,10 +307,30 @@ impl App {
                 }
                 self.hub.action(action)
             }
+            Action::Freeze => {
+                if self.hub.exchange.still.is_some() {
+                    self.trigger(Action::Start);
+                } else if !self.hub.stopped && self.bridge.connected() {
+                    if let Some(frame) = self.frame.take() {
+                        self.trigger(Action::Pause);
+                        self.hub.exchange.menu = false;
+                        self.hub.exchange.still = Some(frame);
+                    }
+                }
+            }
             Action::Start if !self.hub.stopped => (),
             Action::Start | Action::Pause => {
+                self.drop_still();
                 self.cancel();
                 self.hub.exchange.stop_input(&self.bridge);
+                if self.hub.stopped {
+                    self.hub.exchange.stats = policy::Stats::default();
+                    self.stamp = Instant::now();
+                    self.fps = 0;
+                    self.frames = 0;
+                } else {
+                    self.hub.exchange.stats.update(Instant::now(), false);
+                }
                 self.bridge.toggle_pause();
                 self.idle = policy::Idle::default();
                 self.hub.exchange.idle_warning = None;
@@ -297,12 +342,19 @@ impl App {
                 self.focus = None;
                 self.hub.exchange.audio = self.bridge.audio_enabled();
             }
+            Action::Extend => {
+                self.idle.touch(Instant::now());
+                self.hub.exchange.idle_warning = None;
+            }
             Action::Tools => {
+                self.cancel();
                 self.hub.exchange.release_keys(&self.bridge);
-                self.hub.exchange.menu = true;
+                self.hub.exchange.menu = !self.hub.exchange.menu;
+                self.focus = None;
                 self.hover = None;
             }
             Action::Panel => {
+                self.hub.exchange.menu = false;
                 self.cancel();
                 self.hub.exchange.release_keys(&self.bridge);
                 self.switch_mode = true;
@@ -321,7 +373,40 @@ impl App {
             }
         }
     }
+    fn drop_still(&mut self) {
+        if self.hub.exchange.still.take().is_some() {
+            self.painter = None;
+        }
+    }
+    fn scroll_if_ready(&mut self) {
+        if self.hub.page == Page::Mirror
+            && self.frame.is_some()
+            && self.finger.is_none()
+            && self.bridge.connected()
+        {
+            if let Some((x, y, end_x, end_y)) = self.wheel.take(Instant::now()) {
+                self.bridge.swipe(x, y, end_x, end_y);
+            }
+        } else {
+            self.wheel = policy::Wheel::default();
+        }
+    }
+    unsafe fn refresh_timer(&mut self, hwnd: HWND) {
+        let delay = if IsIconic(hwnd).as_bool() {
+            250
+        } else if self.motion.running() || self.wheel.pending() {
+            16
+        } else if self.hub.stopped {
+            160
+        } else {
+            100
+        };
+        if self.timer_ms != delay && SetTimer(Some(hwnd), 1, delay, None) != 0 {
+            self.timer_ms = delay;
+        }
+    }
     fn cancel(&mut self) {
+        self.wheel = policy::Wheel::default();
         if let Some((x, y)) = self.finger.take() {
             self.bridge.release(x, y);
         }
@@ -346,22 +431,35 @@ unsafe fn activate(app: &mut App, hwnd: HWND, a: Action, pinned: bool) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        Action::Quick(cmd) => app.hub.exchange.start(hwnd, &app.bridge, cmd),
+        Action::Quick(cmd) => {
+            if matches!(
+                cmd,
+                clipboard::Command::Timeout(_) | clipboard::Command::Eco
+            ) {
+                app.idle.touch(Instant::now());
+                app.hub.exchange.idle_warning = None;
+            }
+            app.hub.exchange.start(hwnd, &app.bridge, cmd);
+        }
         _ => app.trigger(a),
     }
 }
 unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_WTSSESSION_CHANGE if wp.0 == 7 => {
+            app.drop_still();
             if !app.hub.stopped {
                 app.trigger(Action::Pause);
             }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             return Some(LRESULT(0));
         }
         WM_POWERBROADCAST if wp.0 as u32 == PBT_APMSUSPEND => {
+            app.drop_still();
             if !app.hub.stopped {
                 app.trigger(Action::Pause);
             }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             return Some(LRESULT(1));
         }
         WM_INPUTLANGCHANGE | WM_SETFOCUS => {
@@ -369,7 +467,8 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = InvalidateRect(Some(hwnd), None, false);
             return None;
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_NCLBUTTONDOWN
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        | WM_NCLBUTTONDOWN
             if app.hub.page == Page::Mirror =>
         {
             app.idle.touch(Instant::now());
@@ -380,6 +479,26 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE if app.finger.is_some() => app.idle.touch(Instant::now()),
         _ => (),
     }
+    // Frames are signalled by the decoder. A timer only handles animation,
+    // power policy and Bluetooth events. Neither message needs a new layout.
+    if matches!(msg, FRAME_READY | WM_TIMER) {
+        app.visibility(IsIconic(hwnd).as_bool(), GetForegroundWindow() == hwnd);
+        let mut dirty = app.tick() || app.motion.running();
+        if app.wheel.pending() {
+            app.scroll_if_ready();
+        }
+        let was_input = app.hub.exchange.keyboard.enabled;
+        dirty |= app.hub.exchange.tick(hwnd, &app.bridge);
+        if was_input != app.hub.exchange.keyboard.enabled {
+            app.observe_language(hwnd);
+        }
+        dirty |= app.check_idle();
+        app.refresh_timer(hwnd);
+        if dirty {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return Some(LRESULT(0));
+    }
     let scale = dpi(hwnd);
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r).ok()?;
@@ -387,6 +506,7 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let aspect = app
         .frame
         .as_ref()
+        .or(app.hub.exchange.still.as_ref())
         .map(|f| f.width as f32 / f.height as f32)
         .unwrap_or_else(|| {
             if window::mini() {
@@ -410,7 +530,7 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         x: lp.0 as i16 as i32,
         y: (lp.0 >> 16) as i16 as i32,
     };
-    if msg == WM_MOUSEWHEEL {
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
         let _ = ScreenToClient(hwnd, &mut point);
     }
     let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
@@ -422,7 +542,7 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let repeat = down && lp.0 & (1 << 30) != 0;
-                let scan = ((lp.0 >> 16) & 0x1ff) as u16;
+                let scan = keyboard::scan(((lp.0 >> 16) & 0x1ff) as u16, wp.0 as u16);
                 if !ready
                     || app.hub.page != Page::Mirror
                     || GetFocus() != hwnd
@@ -444,11 +564,15 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_MOUSEWHEEL
-            | WM_ENTERSIZEMOVE => app.hub.exchange.keyboard.cancel_layout(),
+            | WM_MOUSEHWHEEL | WM_ENTERSIZEMOVE => app.hub.exchange.keyboard.cancel_layout(),
             _ => (),
         }
     }
-    let hit = layout.hit(x, y).filter(|a| a.available(ready));
+    let hit = layout.hit(x, y).filter(|a| {
+        a.available(ready)
+            && (*a != Action::Quick(clipboard::Command::Language)
+                || app.hub.exchange.keyboard.enabled)
+    });
     layout.focus = app.focus;
     let mut dirty = true;
     match msg {
@@ -465,7 +589,7 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h,
                     scale,
                     &layout,
-                    app.frame.as_ref(),
+                    app.frame.as_ref().or(app.hub.exchange.still.as_ref()),
                     app.serial,
                     app.hover,
                     app.pressed,
@@ -479,21 +603,13 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             let _ = EndPaint(hwnd, &ps);
+            app.refresh_timer(hwnd);
             dirty = false;
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
-        WM_SIZE => app.visibility(IsIconic(hwnd).as_bool()),
-        FRAME_READY | WM_TIMER => {
-            app.visibility(IsIconic(hwnd).as_bool());
-            dirty = app.tick() || app.motion.running();
-            let was_input = app.hub.exchange.keyboard.enabled;
-            dirty |= app.hub.exchange.tick(hwnd, &app.bridge);
-            if app.hub.exchange.keyboard.enabled != was_input {
-                app.observe_language(hwnd);
-            }
-            dirty |= app.check_idle();
-        }
+        WM_SIZE => app.visibility(IsIconic(hwnd).as_bool(), GetForegroundWindow() == hwnd),
         WM_LBUTTONDOWN => {
+            app.wheel = policy::Wheel::default();
             app.focus = None;
             if let Some(action) = hit {
                 app.pressed = Some(action);
@@ -552,22 +668,36 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.cancel();
             app.hover = None;
         }
-        WM_MOUSEWHEEL => {
-            if app.hub.page != Page::Mirror {
-                app.hub
-                    .scroll(-((wp.0 >> 16) as i16 as f32) * 0.6, layout.limit);
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = (wp.0 >> 16) as i16 as i32;
+            if app.hub.page != Page::Mirror && msg == WM_MOUSEWHEEL {
+                app.hub.scroll(-(delta as f32) * 0.6, layout.limit);
                 app.hover = None;
             } else if ready
+                && app.finger.is_none()
                 && layout.video.contains(x, y)
-                && app.wheel.is_none_or(|t| t.elapsed().as_millis() > 85)
+                && !app.visibility.paused
             {
-                let d = if (wp.0 >> 16) as i16 > 0 { 0.14 } else { -0.14 };
-                app.bridge.swipe(0.5, 0.5 - d, 0.5, 0.5 + d);
-                app.wheel = Some(Instant::now());
+                let horizontal = msg == WM_MOUSEHWHEEL || (wp.0 & 4) != 0;
+                let step = if msg == WM_MOUSEHWHEEL { -delta } else { delta };
+                app.wheel.push(
+                    Instant::now(),
+                    horizontal,
+                    step,
+                    layout.video.fraction(x, y),
+                );
+                app.scroll_if_ready();
+                app.refresh_timer(hwnd);
             }
         }
         WM_KEYUP | WM_SYSKEYUP if app.hub.exchange.keyboard.enabled => {
-            let scan = ((lp.0 >> 16) & 0x1ff) as u16;
+            if matches!(
+                VIRTUAL_KEY(wp.0 as u16),
+                VK_PACKET | VK_PROCESSKEY | VK_SNAPSHOT | VK_PAUSE
+            ) {
+                return None;
+            }
+            let scan = keyboard::scan(((lp.0 >> 16) & 0x1ff) as u16, wp.0 as u16);
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             app.hub.exchange.keyboard.up(scan, ctrl, shift, &app.bridge);
@@ -588,15 +718,49 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if lp.0 & (1 << 30) != 0 {
                 if app.hub.page == Page::Mirror
                     && ready
+                    && !layout.covers_display()
                     && !matches!(key, VK_PACKET | VK_PROCESSKEY | VK_SNAPSHOT | VK_PAUSE)
                 {
-                    let scan = ((lp.0 >> 16) & 0x1ff) as u16;
+                    let scan = keyboard::scan(((lp.0 >> 16) & 0x1ff) as u16, wp.0 as u16);
                     app.hub
                         .exchange
                         .keyboard
                         .repeat(scan, ctrl, shift, &app.bridge);
                 }
                 return Some(LRESULT(0));
+            }
+            if app.hub.page == Page::Mirror && !ctrl && key == VK_F9 {
+                app.trigger(Action::Freeze);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return Some(LRESULT(0));
+            }
+            if app.hub.page == Page::Mirror
+                && !ctrl
+                && key == VK_ESCAPE
+                && !app.hub.exchange.menu
+                && app.hub.exchange.still.is_some()
+            {
+                app.drop_still();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return Some(LRESULT(0));
+            }
+            if app.hub.page == Page::Mirror
+                && !ctrl
+                && (key == VK_F8 || (key == VK_ESCAPE && app.hub.exchange.menu))
+            {
+                if window::mini() {
+                    app.trigger(Action::Panel);
+                }
+                app.trigger(Action::Tools);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return Some(LRESULT(0));
+            }
+            if app.hub.page == Page::Mirror && ready && app.hub.exchange.keyboard.enabled {
+                if let Some(cmd) = clipboard::Command::edit_key(key, ctrl, shift) {
+                    app.hub.exchange.start(hwnd, &app.bridge, cmd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return Some(LRESULT(0));
+                }
             }
             if key == VK_F7 && app.hub.page == Page::Mirror && !ctrl {
                 app.hub.exchange.idle_warning = None;
@@ -619,7 +783,7 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.trigger(Action::Panel);
                 return Some(LRESULT(0));
             }
-            if !ctrl && !app.hub.exchange.keyboard.enabled {
+            if !ctrl && (!app.hub.exchange.keyboard.enabled || layout.covers_display()) {
                 if key == VK_TAB {
                     app.focus = layout.focus_after(app.focus, shift, ready);
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -702,7 +866,10 @@ unsafe fn dispatch(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => return None,
                 }
             } else {
-                let scan = ((lp.0 >> 16) & 0x1ff) as u16;
+                let scan = keyboard::scan(((lp.0 >> 16) & 0x1ff) as u16, wp.0 as u16);
+                if layout.covers_display() {
+                    return Some(LRESULT(0));
+                }
                 if app.frame.is_some()
                     && !matches!(key, VK_PACKET | VK_PROCESSKEY | VK_SNAPSHOT | VK_PAUSE)
                     && app
@@ -840,7 +1007,7 @@ unsafe fn open() -> Result<()> {
     let _ = WTSRegisterSessionNotification(hwnd, 0);
     window::restore(hwnd);
     STATE.with(|s| s.replace(Some(App::new(hwnd))));
-    SetTimer(Some(hwnd), 1, 25, None);
+    SetTimer(Some(hwnd), 1, 100, None);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -859,30 +1026,7 @@ unsafe fn open() -> Result<()> {
                 window::toggle(hwnd);
             }
         }
-        // A system dialog runs its own event loop. Never borrow STATE across it.
-        let show_menu = STATE.with(|s| {
-            let mut state = s.borrow_mut();
-            let tools = &mut state.as_mut()?.hub.exchange;
-            std::mem::take(&mut tools.menu).then_some((
-                tools.keyboard.enabled,
-                tools.audio,
-                tools.background,
-                tools.prefs,
-            ))
-        });
-        if let Some((keyboard, audio, background, prefs)) = show_menu {
-            let result = clipboard::popup(hwnd, keyboard, audio, background, prefs);
-            STATE.with(|s| {
-                if let Some(app) = s.borrow_mut().as_mut() {
-                    match result {
-                        Ok(Some(command)) => app.hub.exchange.start(hwnd, &app.bridge, command),
-                        Ok(None) => (),
-                        Err(_) => app.hub.exchange.fail("Меню недоступно"),
-                    }
-                }
-            });
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+        // Never borrow STATE across a system dialog.
         let dial = STATE.with(|s| s.borrow_mut().as_mut()?.hub.dial.take());
         if let Some(initial) = dial {
             if let Some(number) = compose::dial(hwnd, initial) {

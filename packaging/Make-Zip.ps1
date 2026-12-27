@@ -29,7 +29,7 @@ foreach ($name in @(
     'SECURITY.md','CONTRIBUTING.md','ios/README.md',
     'docs/windows.md','docs/continuity.md','notifications/README.md','telephony/README.md',
     'docs/stream-power.md','docs/screens/alerts.png','docs/screens/calls.png',
-    'docs/screens/messages.png','docs/screens/mirror.png',
+    'docs/screens/messages.png','docs/screens/mirror.png','docs/screens/session.png',
     'Start-viewer.cmd','Stop-viewer.cmd',
     'packaging/Activation.ps1','packaging/AppxManifest.xml','packaging/Runtime.ps1',
     'packaging/Launch.ps1','packaging/Register.ps1','packaging/Unregister.ps1'

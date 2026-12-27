@@ -5,7 +5,11 @@ use idevice::{
     rsd::RsdHandshake,
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -16,6 +20,74 @@ pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 1392;
 const ACTIVE_REPORT: Duration = Duration::from_millis(850);
 const QUIET_REPORT: Duration = Duration::from_secs(3);
+
+fn valid_rtcp(data: &[u8]) -> bool {
+    // A receiver report or another control packet can be the only sign of a
+    // healthy stream on a still display. Check framing, not just the type byte.
+    data.len() >= 4
+        && data[0] >> 6 == 2
+        && is_rtcp(data)
+        && (usize::from(u16::from_be_bytes([data[2], data[3]])) + 1) * 4 <= data.len()
+}
+
+// FFmpeg may keep consuming Annex-B data without producing any pixels. Count
+// distinct, advancing RTP timestamps, not fragments or control packets. Reset
+// on a quiet screen so a long pause between two pictures is never a stall.
+#[derive(Default)]
+struct DecodeProgress {
+    timestamp: Option<u32>,
+    last: Option<Instant>,
+    since: Option<Instant>,
+    pictures: u32,
+    requested: bool,
+}
+
+impl DecodeProgress {
+    fn observe(&mut self, ts: u32, now: Instant) {
+        if self
+            .last
+            .is_some_and(|last| now - last >= Duration::from_secs(2))
+        {
+            *self = Self::default();
+        }
+        if self
+            .timestamp
+            .is_some_and(|prev| ts.wrapping_sub(prev) as i32 <= 0)
+        {
+            return;
+        }
+        self.timestamp = Some(ts);
+        self.last = Some(now);
+        self.since.get_or_insert(now);
+        self.pictures = self.pictures.saturating_add(1);
+    }
+
+    fn needs_refresh(&mut self, now: Instant, decoded: bool) -> Result<bool> {
+        if decoded
+            || self
+                .last
+                .is_none_or(|last| now - last >= Duration::from_secs(2))
+        {
+            *self = Self::default();
+            return Ok(false);
+        }
+        let wait = if self.requested { 5 } else { 3 };
+        if self.pictures < 4
+            || self
+                .since
+                .is_none_or(|t| now - t < Duration::from_secs(wait))
+        {
+            return Ok(false);
+        }
+        if self.requested {
+            bail!("Декодер не выдаёт кадры после запроса ключевого кадра");
+        }
+        self.requested = true;
+        self.pictures = 0;
+        self.since = Some(now);
+        Ok(true)
+    }
+}
 
 fn timeout_seconds(value: &plist::Value) -> Option<u32> {
     if let Some(n) = value.as_unsigned_integer() {
@@ -154,7 +226,11 @@ impl Media {
     pub async fn stop(&mut self) {
         let _ = time::timeout(Duration::from_secs(2), self.display.stop_media_stream()).await;
     }
-    async fn pump(&mut self, mut stdin: tokio::process::ChildStdin) -> Result<()> {
+    async fn pump(
+        &mut self,
+        mut stdin: tokio::process::ChildStdin,
+        decoded: &AtomicBool,
+    ) -> Result<()> {
         let mut hevc = HevcDepacketizer::new();
         let mut report = ReportBlock {
             source_ssrc: self.remote,
@@ -165,6 +241,8 @@ impl Media {
         let mut sr = None;
         let mut fir_seq = 0u8;
         let mut recovery = Recovery::default();
+        let mut progress = DecodeProgress::default();
+        let mut started = false;
         let mut last_packet = Instant::now();
         let mut last_video = last_packet;
         let mut quiet_since = None;
@@ -175,27 +253,39 @@ impl Media {
                     if self.port==0 {continue}
                     if let Some(t)=sr {report.dlsr=Instant::now().duration_since(t).as_secs_f32().mul_add(65536.,0.) as u32;}
                     let lost = recovery.needs_refresh();
-                    let refresh = !hevc.has_parameter_sets() || lost;
+                    let output = decoded.swap(false, Ordering::Relaxed);
+                    started |= output;
+                    let stalled = started && progress.needs_refresh(Instant::now(), output)?;
+                    let refresh = !hevc.has_parameter_sets() || lost || stalled;
                     let msg=if refresh {
                         fir_seq=fir_seq.wrapping_add(1);
                         build_keyframe_request(self.local,"Privet",report.source_ssrc,&[report],fir_seq)
                     } else{build_liveness(self.local,"Privet",&[report])};
-                    self.socket.send_to(self.port,msg).await?;
+                    // The tunnel adapter acknowledges sends via a oneshot. A
+                    // stuck adapter must not disable every subsequent timeout.
+                    time::timeout(Duration::from_secs(5), self.socket.send_to(self.port,msg))
+                        .await.context("Нет ответа туннеля RTCP")??;
                     let period=report_period(self.rtcp_timeout,last_video.elapsed(),refresh);
                     quiet_since=(period==QUIET_REPORT).then(Instant::now);
                     if quiet_since.is_some() {tick.reset_after(period);}
                 }
                 pkt=self.socket.recv()=>{
                     let pkt=pkt?;
-                    last_packet=Instant::now();
-                    if self.port==0 { self.port=pkt.source_port; }
-                    if is_rtcp(&pkt.data){
-                        if let Some(s)=SenderReport::parse_first(&pkt.data){report.lsr=s.ntp_middle;sr=Some(Instant::now());}
+                    if valid_rtcp(&pkt.data){
+                        if self.port==0 { self.port=pkt.source_port; }
+                        last_packet=Instant::now();
+                        if let Some(s)=SenderReport::parse_first(&pkt.data){
+                            report.lsr=s.ntp_middle;
+                            sr=Some(last_packet);
+                        }
                         continue;
                     }
                     let Some(r)=RtpPacket::parse(&pkt.data) else { continue };
-                    if r.payload_type!=100 {continue}
+                    if r.payload_type!=100 || r.payload.len()<2 {continue}
+                    if self.port==0 { self.port=pkt.source_port; }
+                    last_packet=Instant::now();
                     last_video=last_packet;
+                    if started { progress.observe(r.timestamp, last_video); }
                     if let Some(previous) = quiet_since.take() {
                         tick.reset_at((previous + ACTIVE_REPORT).max(last_video));
                     }
@@ -225,51 +315,58 @@ impl Media {
                     PathBuf::from("ffmpeg.exe")
                 }
             });
-        let mut decoder = Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-flags",
-                "low_delay",
-                "-threads",
-                "3",
-                "-thread_type",
-                "slice",
-                "-f",
-                "hevc",
-                "-i",
-                "pipe:0",
-                "-an",
-                "-vf",
-                &format!("scale={WIDTH}:{HEIGHT}:flags=fast_bilinear"),
-                "-fps_mode",
-                "passthrough",
-                "-pix_fmt",
-                "bgra",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .creation_flags(0x08000000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Требуется ffmpeg.exe")?;
+        // CreateProcess can block on Windows. The session must still be able
+        // to process a pause and stop the phone while FFmpeg is starting.
+        let mut decoder = tokio::task::spawn_blocking(move || {
+            Command::new(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-flags",
+                    "low_delay",
+                    "-threads",
+                    "3",
+                    "-thread_type",
+                    "slice",
+                    "-f",
+                    "hevc",
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-vf",
+                    &format!("scale={WIDTH}:{HEIGHT}:flags=fast_bilinear"),
+                    "-fps_mode",
+                    "passthrough",
+                    "-pix_fmt",
+                    "bgra",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .creation_flags(0x08000000)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+        })
+        .await?
+        .context("Требуется ffmpeg.exe")?;
         let input = decoder.stdin.take().unwrap();
         let mut output = decoder.stdout.take().unwrap();
+        let decoded = AtomicBool::new(false);
         tokio::select! {
-            result=self.pump(input)=>result,
+            result=self.pump(input, &decoded)=>result,
             result=async{
                 loop{
                     let mut pixels=vec![0;WIDTH*HEIGHT*4];
                     output.read_exact(&mut pixels).await.context("Декодирование HEVC")?;
+                    decoded.store(true, Ordering::Relaxed);
                     emit(pixels);
                 }
             }=>result
@@ -280,6 +377,52 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_only_stream_is_alive_but_truncated_packets_are_not() {
+        assert!(valid_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1]));
+        assert!(!valid_rtcp(&[0x80, 201]));
+        assert!(!valid_rtcp(&[0x80, 201, 0, 1]));
+        assert!(!valid_rtcp(&[0x40, 201, 0, 0]));
+    }
+
+    #[test]
+    fn stalled_decode_requests_one_refresh_before_restarting() {
+        let start = Instant::now();
+        let mut p = DecodeProgress::default();
+        for i in 0..=8 {
+            let now = start + Duration::from_secs(i);
+            p.observe((u32::MAX - 2).wrapping_add(i as u32), now);
+            let action = p.needs_refresh(now, false);
+            if i == 8 {
+                assert!(action.is_err());
+            } else {
+                assert_eq!(action.unwrap(), i == 3);
+            }
+        }
+    }
+
+    #[test]
+    fn static_screen_fragmented_frames_and_decoder_recovery() {
+        let start = Instant::now();
+        let mut p = DecodeProgress::default();
+        for i in 0..=3 {
+            let now = start + Duration::from_secs(i);
+            p.observe(i as u32, now);
+            assert_eq!(p.needs_refresh(now, false).unwrap(), i == 3);
+        }
+        assert!(
+            !p.needs_refresh(start + Duration::from_secs(4), true)
+                .unwrap()
+        );
+        for i in 5..200 {
+            let now = start + Duration::from_secs(i);
+            if i < 50 || i % 20 == 0 {
+                p.observe(10, now);
+                p.observe(9, now);
+            }
+            assert!(!p.needs_refresh(now, false).unwrap());
+        }
+    }
     #[test]
     fn idle_feedback_requires_explicit_timeout_and_a_healthy_stream() {
         assert_eq!(timeout_seconds(&20u64.into()), Some(20));

@@ -35,10 +35,13 @@ The [optional SwiftUI app](ios/README.md) records manual battery measurements lo
 | Ctrl+M | Toggle iPhone system audio. Re-enable keyboard after stream restart |
 | Ctrl+B | Request a single power and temperature sample |
 | F7 | Reset the inactivity countdown |
+| F8 | Session panel with frame history, battery check, idle timer and focus pause |
+| F9 | Keep the current frame in memory and stop mirroring. Press again to resume, Esc to discard |
+| Shift + wheel | Horizontal swipe at the cursor |
 
 **Keyboard following.** With direct input enabled, Privet observes language changes in its Windows window and sends one Control-Space to iOS per transition. For best results use two languages in matching order and align them once with F6. The label shows the PC language. Privet cannot query the selected iOS keyboard. Emoji, other input sources and app-specific changes can cause drift. Disable following under **Ещё** for manual switching with Ctrl+Shift or left Alt+Shift.
 
-**Power.** Eco mode stops the session after two minutes without input, warns 20 seconds beforehand and pauses a hidden window after three seconds. Disable **Эко** for watching a long video. Background audio is a separate opt-in and keeps the video stream active too. A smaller window only changes the Windows display size. [How to compare power use](docs/stream-power.md).
+**Power.** Open [the session panel](docs/screens/session.png) with F8. Eco stops video after two minutes without input by default. Choose 30 seconds, two minutes, five minutes or off. Hidden windows pause after three seconds in Eco or eight otherwise. Focus pause is optional. Background audio is a separate opt-in that keeps the video stream running too. F9 lets you read without streaming. Minimizing, switching tabs, sleep or a Windows session lock clears the still. None of these actions turns off the physical iPhone screen. [How to compare power use](docs/stream-power.md).
 
 ## Scope
 

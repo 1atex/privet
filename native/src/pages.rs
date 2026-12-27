@@ -547,8 +547,9 @@ impl Layout {
         if !panel && hub.page == Page::Mirror {
             let mut l = Self::new(w, h, aspect, false);
             if hub.stopped {
-                l.start_button();
+                l.start_button(hub.exchange.still.is_some());
             }
+            l.set_warning(hub);
             return l;
         }
         let mut l = Self::new(w, h - TOP, aspect, true);
@@ -559,8 +560,14 @@ impl Layout {
         for k in &mut l.keys {
             k.r.y += TOP;
         }
-        if hub.page == Page::Mirror && hub.stopped {
-            l.start_button();
+        if hub.page == Page::Mirror && hub.exchange.menu {
+            l.show_tools(w, h, TOP);
+        }
+        if hub.page == Page::Mirror && hub.stopped && l.video.w > 0. {
+            l.start_button(hub.exchange.still.is_some());
+        }
+        if hub.page == Page::Mirror {
+            l.set_warning(hub);
         }
         let full = (w - 32.).min(880.);
         let brand = if w >= 740. { 142. } else { 0. };

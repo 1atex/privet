@@ -5,12 +5,16 @@ use std::{path::PathBuf, time::Instant};
 pub struct Preferences {
     pub eco: bool,
     pub follow: bool,
+    pub timeout: u64,
+    pub focus_pause: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             eco: true,
             follow: true,
+            timeout: 120,
+            focus_pause: false,
         }
     }
 }
@@ -27,6 +31,9 @@ impl Preferences {
             match line {
                 "eco=false" => p.eco = false,
                 "follow=false" => p.follow = false,
+                "timeout=30" => p.timeout = 30,
+                "timeout=300" => p.timeout = 300,
+                "focus_pause=true" => p.focus_pause = true,
                 _ => (),
             }
         }
@@ -42,9 +49,23 @@ impl Preferences {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(path, format!("eco={}\nfollow={}\n", self.eco, self.follow))?;
+            std::fs::write(path, self.serialize())?;
         }
         Ok(())
+    }
+    fn serialize(self) -> String {
+        format!(
+            "eco={}\nfollow={}\ntimeout={}\nfocus_pause={}\n",
+            self.eco, self.follow, self.timeout, self.focus_pause
+        )
+    }
+    pub fn eco_label(self) -> &'static str {
+        match (self.eco, self.timeout) {
+            (false, _) => "Эко · выкл",
+            (_, 30) => "Эко · 30 с",
+            (_, 300) => "Эко · 5 мин",
+            _ => "Эко · 2 мин",
+        }
     }
 }
 
@@ -85,7 +106,38 @@ impl Languages {
     }
 }
 
-pub const IDLE_SECONDS: u64 = 120;
+/// Durations count only time with a live image, including a static screen.
+/// A stopped or interrupted session never contributes frames to a later one.
+#[derive(Default)]
+pub struct Stats {
+    pub seconds: u64,
+    last: Option<Instant>,
+    elapsed: std::time::Duration,
+    pub fps: [u8; 30],
+}
+impl Stats {
+    pub fn update(&mut self, now: Instant, live: bool) {
+        if let Some(t) = self.last.take() {
+            self.elapsed += now.saturating_duration_since(t);
+            self.seconds = self.elapsed.as_secs();
+        }
+        if live {
+            self.last = Some(now);
+        }
+    }
+    pub fn sample(&mut self, fps: u32) {
+        self.fps.rotate_left(1);
+        self.fps[29] = fps.min(255) as u8;
+    }
+    pub fn clock(&self) -> String {
+        let s = self.seconds;
+        if s >= 3600 {
+            format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        } else {
+            format!("{:02}:{:02}", s / 60, s % 60)
+        }
+    }
+}
 #[derive(Default)]
 pub struct Idle {
     last: Option<Instant>,
@@ -94,14 +146,76 @@ impl Idle {
     pub fn touch(&mut self, now: Instant) {
         self.last = Some(now);
     }
-    pub fn remaining(&mut self, now: Instant, running: bool) -> Option<u64> {
-        if !running {
+    pub fn remaining(&mut self, now: Instant, limit: Option<u64>) -> Option<u64> {
+        let Some(limit) = limit else {
             self.last = None;
             return None;
-        }
+        };
         let elapsed = now.saturating_duration_since(*self.last.get_or_insert(now));
-        let remaining = IDLE_SECONDS.saturating_sub(elapsed.as_secs());
-        (remaining <= 20).then_some(remaining)
+        let remaining = limit.saturating_sub(elapsed.as_secs());
+        (remaining <= (limit / 3).min(20)).then_some(remaining)
+    }
+}
+
+/// Windows wheel deltas can be much smaller than one notch. Coalesce them
+/// without interrupting the previous 84 ms HID swipe or queuing a long tail.
+#[derive(Default)]
+pub struct Wheel {
+    pending: i32,
+    horizontal: bool,
+    position: (f32, f32),
+    last_event: Option<Instant>,
+    sent: Option<Instant>,
+}
+impl Wheel {
+    pub fn push(&mut self, now: Instant, horizontal: bool, delta: i32, position: (f32, f32)) {
+        if self.horizontal != horizontal
+            || self.pending.signum() != delta.signum()
+            || self
+                .last_event
+                .is_some_and(|t| now.saturating_duration_since(t).as_millis() > 160)
+        {
+            self.pending = 0;
+        }
+        self.horizontal = horizontal;
+        self.last_event = Some(now);
+        self.pending = (self.pending + delta).clamp(-240, 240);
+        self.position = position;
+    }
+    pub fn pending(&self) -> bool {
+        self.pending != 0
+    }
+    pub fn take(&mut self, now: Instant) -> Option<(f32, f32, f32, f32)> {
+        if !self.pending() {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.last_event?).as_millis();
+        if age > 220 {
+            self.pending = 0;
+            return None;
+        }
+        if self
+            .sent
+            .is_some_and(|t| now.saturating_duration_since(t).as_millis() < 92)
+            || (self.pending.abs() < 120 && age < 32)
+        {
+            return None;
+        }
+        let n = self.pending.clamp(-120, 120);
+        self.pending -= n;
+        if n.abs() < 12 {
+            return None;
+        }
+        self.sent = Some(now);
+        let (x, y) = self.position;
+        let dist = n as f32 * (0.14 / 120.);
+        let x = x.clamp(0.18, 0.82);
+        let y = y.clamp(0.2, 0.8);
+        Some(if self.horizontal {
+            (x - dist, y, x + dist, y)
+        } else {
+            (x, y - dist, x, y + dist)
+        })
     }
 }
 
@@ -109,6 +223,69 @@ impl Idle {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn trackpad_deltas_merge_reverse_and_expire() {
+        let mut w = Wheel::default();
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        for i in 0..3 {
+            w.push(t(i), false, 30, (0., 1.));
+            assert!(w.take(t(i)).is_none());
+        }
+        w.push(t(4), false, 30, (0., 1.));
+        let (x, y, x2, y2) = w.take(t(4)).unwrap();
+        assert!(x > 0. && x == x2 && y2 < 1. && y2 > y);
+        w.push(t(5), false, 240, (0.5, 0.5));
+        assert!(w.take(t(41)).is_none());
+        w.push(t(42), true, -60, (0.5, 0.5));
+        let (x, y, x2, y2) = w.take(t(102)).unwrap();
+        assert!(x2 < x && y == y2 && !w.pending());
+        w.push(t(110), true, -120, (0.5, 0.5));
+        assert!(w.take(t(480)).is_none() && !w.pending());
+    }
+    #[test]
+    fn wheel_bursts_leave_at_most_two_strokes() {
+        let mut w = Wheel::default();
+        let now = Instant::now();
+        for _ in 0..99 {
+            w.push(now, false, -120, (0.5, 0.5));
+        }
+        assert!(w.take(now).is_some());
+        assert!(w.take(now + Duration::from_millis(94)).is_some());
+        assert!(!w.pending());
+    }
+    #[test]
+    fn session_time_excludes_pauses() {
+        let t = Instant::now();
+        let mut stats = Stats::default();
+        for (s, live) in [
+            (0, true),
+            (3, false),
+            (132, false),
+            (180, true),
+            (240, false),
+        ] {
+            stats.update(t + Duration::from_secs(s), live);
+        }
+        assert_eq!(stats.clock(), "01:03");
+        for fps in 0..32 {
+            stats.sample(fps);
+        }
+        assert_eq!((stats.fps[0], stats.fps[29]), (2, 31));
+    }
+    #[test]
+    fn short_timeout_and_preference_upgrade() {
+        let mut p = Preferences::parse("follow=false\neco=true\ntimeout=0");
+        assert_eq!(p.timeout, 120);
+        p.timeout = 30;
+        p.focus_pause = true;
+        assert_eq!(Preferences::parse(&p.serialize()), p);
+        let mut i = Idle::default();
+        let t = Instant::now();
+        assert_eq!(i.remaining(t, Some(30)), None);
+        assert_eq!(i.remaining(t + Duration::from_secs(20), Some(30)), Some(10));
+        assert_eq!(i.remaining(t + Duration::from_secs(30), Some(30)), Some(0));
+    }
     #[test]
     fn only_actual_changes_switch() {
         let mut l = Languages::default();
@@ -128,14 +305,14 @@ mod tests {
         let mut i = Idle::default();
         let start = Instant::now();
         let t = |s| start + Duration::from_secs(s);
-        assert_eq!(i.remaining(start, true), None);
-        assert_eq!(i.remaining(t(100), true), Some(20));
+        assert_eq!(i.remaining(start, Some(120)), None);
+        assert_eq!(i.remaining(t(100), Some(120)), Some(20));
         i.touch(t(104));
-        assert_eq!(i.remaining(t(120), true), None);
-        assert_eq!(i.remaining(t(223), true), Some(1));
-        assert_eq!(i.remaining(t(224), true), Some(0));
-        assert_eq!(i.remaining(t(225), false), None);
-        assert_eq!(i.remaining(t(900), true), None);
+        assert_eq!(i.remaining(t(120), Some(120)), None);
+        assert_eq!(i.remaining(t(223), Some(120)), Some(1));
+        assert_eq!(i.remaining(t(224), Some(120)), Some(0));
+        assert_eq!(i.remaining(t(225), None), None);
+        assert_eq!(i.remaining(t(900), Some(120)), None);
     }
     #[test]
     fn preferences_fail_closed() {

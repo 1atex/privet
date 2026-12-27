@@ -17,20 +17,22 @@ fn value(data: &plist::Dictionary, key: &str) -> Option<i64> {
 }
 fn format_sample(data: &plist::Dictionary, temp: Option<i64>) -> String {
     let mut parts = Vec::new();
-    if let Some(t) = temp {
+    if let Some(t) = temp.filter(|t| (-5000..=10000).contains(t)) {
         parts.push(format!("{:.1} °C", t as f64 / 100.));
     }
     let get = |key| value(data, key);
-    if get("ExternalConnected") == Some(1) || get("IsCharging") == Some(1) {
+    let power = (get("ExternalConnected"), get("IsCharging"));
+    if matches!(power, (Some(1), _) | (_, Some(1))) {
         parts.push("Питание".to_string());
-    } else if let Some(mw) = get("BatteryData.BatteryPower")
-        .or_else(|| get("PowerTelemetryData.BatteryPower"))
-        .or_else(|| Some(get("Amperage")?.checked_mul(get("Voltage")?)? / 1000))
+    } else if power == (Some(0), Some(0))
+        && let Some(mw) = get("BatteryData.BatteryPower")
+            .or_else(|| get("PowerTelemetryData.BatteryPower"))
+            .or_else(|| Some(get("Amperage")?.checked_mul(get("Voltage")?)? / 1000))
         && mw <= 0
     {
         parts.push(format!("{:.2} Вт", mw as f64 / -1000.));
     }
-    if let Some(percent) = get("CurrentCapacity") {
+    if let Some(percent) = get("CurrentCapacity").filter(|p| (0..=100).contains(p)) {
         parts.push(format!("{percent}%"));
     }
     if parts.is_empty() {
@@ -83,8 +85,13 @@ mod tests {
         data.insert("CurrentCapacity".into(), 53.into());
         data.insert("Amperage".into(), (-601).into());
         data.insert("Voltage".into(), 3888.into());
+        assert_eq!(format_sample(&data, Some(99999)), "53%");
+        data.insert("ExternalConnected".into(), false.into());
+        data.insert("IsCharging".into(), false.into());
         assert_eq!(format_sample(&data, Some(3629)), "36,3 °C · 2,34 Вт · 53%");
         data.insert("ExternalConnected".into(), true.into());
         assert_eq!(format_sample(&data, None), "Питание · 53%");
+        data.insert("CurrentCapacity".into(), 255.into());
+        assert_eq!(format_sample(&data, None), "Питание");
     }
 }
